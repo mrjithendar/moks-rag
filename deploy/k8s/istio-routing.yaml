@@ -312,7 +312,8 @@ spec:
         - operation:
             ports: ["6333", "6334", "5001", "4000", "8000"]
 ---
-# Allow Istio ingress gateway and internal consumer namespaces (moks-sre, jithendar) to reach rag-api.
+# Allow Istio ingress gateway and internal consumer namespaces (moks-sre, jithendar, and jithendar-runs: its flow run
+# pods, moks-cms D-114) to reach rag-api.
 apiVersion: security.istio.io/v1
 kind: AuthorizationPolicy
 metadata:
@@ -329,7 +330,7 @@ spec:
   rules:
     - from:
         - source:
-            namespaces: ["istio-ingress", "rag", "moks-sre", "jithendar"]
+            namespaces: ["istio-ingress", "rag", "moks-sre", "jithendar", "jithendar-runs"]
       to:
         - operation:
             ports: ["8000"]
@@ -410,7 +411,8 @@ spec:
         - operation:
             ports: ["5001"]
 ---
-# Allow the Istio ingress gateway (https://jithendar.com/llm, VirtualService litellm) and namespace jithendar (moks-cms,
+# Allow the Istio ingress gateway (https://jithendar.com/llm, VirtualService litellm), namespace jithendar-runs (the flow
+# run pods, moks-cms D-114) and namespace jithendar (moks-cms,
 # in-cluster at http://litellm.rag.svc.cluster.local:4000, once it calls LiteLLM) to reach LiteLLM. LiteLLM's keys still
 # decide what each request may do. Namespace rag is admitted by rag-internal-services.
 apiVersion: security.istio.io/v1
@@ -429,7 +431,7 @@ spec:
   rules:
     - from:
         - source:
-            namespaces: ["istio-ingress", "jithendar"]
+            namespaces: ["istio-ingress", "jithendar", "jithendar-runs"]
       to:
         - operation:
             ports: ["4000"]

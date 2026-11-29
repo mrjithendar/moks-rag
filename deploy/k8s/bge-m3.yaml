@@ -246,6 +246,13 @@ spec:
           podSelector:
             matchLabels:
               app: jithendar-com
+        # jithendar.com's flow run pods (moks-cms D-114, namespace jithendar-runs): news dedupe and reindexing embed.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: jithendar-runs
+          podSelector:
+            matchLabels:
+              app: flow-run
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: moks-sre
@@ -317,6 +324,9 @@ spec:
             principals:
               - "cluster.local/ns/rag/sa/rag-api"
               - "cluster.local/ns/jithendar/sa/default"
+              # jithendar.com's agent service (Ask the Blog) and its flow run pods (moks-cms D-114).
+              - "cluster.local/ns/jithendar/sa/seo-agent-manager"
+              - "cluster.local/ns/jithendar-runs/sa/flow-runner"
               - "cluster.local/ns/moks-sre/sa/moks"
       to:
         - operation:
