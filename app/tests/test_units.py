@@ -302,6 +302,58 @@ async def test_docling_failure_and_deadline() -> None:
     assert err.value.kind == "timeout"
 
 
+def docling_answering(result: dict[str, Any]) -> Any:
+    """A docling-serve whose task succeeds and whose result is this."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/async"):
+            return httpx.Response(200, json={"task_id": "t4"})
+        if request.url.path.startswith("/v1/status/"):
+            return httpx.Response(200, json={"task_status": "success"})
+        return httpx.Response(200, json=result)
+
+    return handler
+
+
+# What docling-serve 1.39.0 answered for a three-page PDF whose second page it could not parse.
+PARTIAL = {
+    "status": "partial_success",
+    "document": {"md_content": "Page 1 text.\n\nPage 3 text."},
+    "errors": [
+        {
+            "component_type": "document_backend",
+            "module_name": "preprocess",
+            "error_message": "Page 2 failed to parse.",
+            "category": "backend_failure",
+            "page_no": 2,
+        }
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    ("result", "message"),
+    [
+        (PARTIAL, "converted only part of the file: page 2: Page 2 failed to parse"),
+        (
+            {"status": "failure", "errors": [{"error_message": "load document " + "a" * 64}]},
+            r"could not convert the file: load document$",
+        ),
+        ({"status": "skipped", "document": {"md_content": "x"}}, "could not convert.*skipped"),
+        (
+            {"status": "partial_success", "errors": [{"error_message": f"e{i}"} for i in range(5)]},
+            r"e0; e1; e2 \(and 2 more\)$",
+        ),
+    ],
+)
+async def test_docling_result_that_is_not_complete_is_refused(
+    result: dict[str, Any], message: str
+) -> None:
+    async with mock_client(docling_answering(result)) as http:
+        with pytest.raises(DocumentConversionFailed, match=message):
+            await DoclingClient(make_settings(), http).parse_file("a.pdf", b"%PDF")
+
+
 async def test_llm_stream_checks_status_before_streaming() -> None:
     def rate_limited(request: httpx.Request) -> httpx.Response:
         return httpx.Response(429, headers={"retry-after": "3"}, text="slow down")

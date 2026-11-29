@@ -4,11 +4,17 @@ rag-api submits the file (/v1/convert/file/async), long-polls the task
 (/v1/status/poll/{id}?wait=...) and then fetches the result (/v1/result/{id}). No single HTTP
 request waits for a whole conversion, so a large PDF is not cut off by rag-api's HTTP timeout.
 DOCLING_TIMEOUT_SECONDS bounds the whole conversion (empty = no limit).
+
+A task can end "success" while the conversion did not: the result has its own status, and
+"partial_success" (a page docling could not parse, a document timeout) still carries the text of
+the other pages. Only a result that is itself "success" is used, so a part of a file is never
+indexed as the whole of it.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import time
 from typing import Any
 
@@ -31,6 +37,10 @@ _PLAIN_TEXT_MIMES = frozenset(
 )
 _DONE = frozenset({"success", "partial_success"})
 _FAILED = frozenset({"failure", "skipped"})
+# docling names a document by its content hash; the hash tells a reader nothing.
+_DOCUMENT_HASH = re.compile(r"(document|key=)\s*[0-9a-f]{64}")
+# How many of docling's errors an answer repeats.
+_ERRORS_SHOWN = 3
 
 
 def _extract_markdown(payload: dict[str, Any]) -> str | None:
@@ -47,6 +57,31 @@ def _extract_markdown(payload: dict[str, Any]) -> str | None:
             if isinstance(value, str) and value.strip():
                 return value.strip()
     return None
+
+
+def result_errors(payload: dict[str, Any]) -> list[str]:
+    """What a /v1/result body says went wrong, one line per error."""
+    messages: list[str] = []
+    for item in payload.get("errors") or []:
+        if not isinstance(item, dict):
+            continue
+        text = _DOCUMENT_HASH.sub(r"\1", str(item.get("error_message") or ""))
+        page = item.get("page_no")
+        messages.append(f"page {page}: {text}" if page else text)
+    return messages
+
+
+def _check_result(payload: dict[str, Any]) -> None:
+    """Refuse a result that is not a complete conversion."""
+    status = payload.get("status")
+    if status in (None, "success"):
+        return
+    errors = result_errors(payload)
+    reason = "; ".join(errors[:_ERRORS_SHOWN]) or str(status)
+    if len(errors) > _ERRORS_SHOWN:
+        reason += f" (and {len(errors) - _ERRORS_SHOWN} more)"
+    what = "converted only part of" if status == "partial_success" else "could not convert"
+    raise DocumentConversionFailed(f"docling-serve {what} the file: {reason}")
 
 
 class DoclingClient:
@@ -109,6 +144,8 @@ class DoclingClient:
             result.raise_for_status()
             payload = result.json()
 
+        if isinstance(payload, dict):
+            _check_result(payload)
         markdown = _extract_markdown(payload) if isinstance(payload, dict) else None
         if not markdown:
             raise DocumentConversionFailed("docling-serve returned no text for the file")
