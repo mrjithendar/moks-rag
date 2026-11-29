@@ -45,6 +45,9 @@ const status = (value) => badge(words(value), TONES[value] || "info");
 const fileName = (path) => path.split("/").pop();
 const outputPath = (job, index, kind) => `jobs/${job.id}/files/${index}/${kind}`;
 const time = (seconds) => new Date(seconds * 1000).toLocaleString();
+const jobLabel = (j) =>
+  `${time(j.created_at)} · ${j.repo.split("/")[1]} · ${j.files.length} file${j.files.length > 1 ? "s" : ""} · ${j.action} · ${words(j.status)}`;
+const unfinished = (job) => job.status === "queued" || job.status === "running";
 
 function markdownView(text) {
   if (raw) return h("pre", { class: "text" }, text);
@@ -343,6 +346,17 @@ export function showResults(view, jobId, fileIndex) {
   let shown = fileIndex;
   let shownKey = "";
   let compareButton;
+  const entries = new Map(); // job id -> its <option> in the list
+  const open = new Set(); // listed jobs that have not finished
+
+  // The list is built once: every later answer about a job renames its entry.
+  const relabel = (job) => {
+    const entry = entries.get(job.id);
+    if (!entry) return;
+    entry.textContent = jobLabel(job);
+    if (unfinished(job)) open.add(job.id);
+    else open.delete(job.id);
+  };
 
   const compareLabel = () => {
     compareButton.textContent = `Compare (${state.compare.length}/2)`;
@@ -365,7 +379,8 @@ export function showResults(view, jobId, fileIndex) {
   };
 
   const drawJob = (job) => {
-    const running = !job.files.every((f) => FINAL.has(f.status));
+    relabel(job);
+    const running = unfinished(job);
     compareButton = h("button", { type: "button", onclick: () => go("#/compare") });
     compareLabel();
     fill(
@@ -448,6 +463,28 @@ export function showResults(view, jobId, fileIndex) {
     return job;
   };
 
+  // The jobs not on screen: they share one queue, so they move while another is shown.
+  const refreshOthers = async (id) => {
+    const { jobs } = await api("jobs");
+    if (mine !== generation) return;
+    jobs.filter((j) => j.id !== id).forEach(relabel);
+    for (const other of open) {
+      if (other !== id && !jobs.some((j) => j.id === other)) open.delete(other); // deleted meanwhile
+    }
+  };
+
+  // Asks again while anything listed is unfinished. The job on screen is redrawn while it runs;
+  // once it has finished only the list changes, so what is being read stays put.
+  const follow = async (id) => {
+    clearTimeout(timer);
+    // A failed look at the list is not worth replacing the job on screen with an error.
+    if ([...open].some((other) => other !== id)) await guard(() => refreshOthers(id), () => {});
+    if (mine !== generation) return;
+    clearTimeout(timer);
+    if (open.has(id)) timer = setTimeout(() => loadJob(id), POLL_MS);
+    else if (open.size) timer = setTimeout(() => follow(id), POLL_MS);
+  };
+
   const loadJob = (id) =>
     guard(
       async () => {
@@ -455,8 +492,7 @@ export function showResults(view, jobId, fileIndex) {
         if (mine !== generation) return;
         drawJob(job);
         drawInspector(job);
-        clearTimeout(timer);
-        if (!job.files.every((f) => FINAL.has(f.status))) timer = setTimeout(() => loadJob(id), POLL_MS);
+        await follow(id);
       },
       (message) => {
         fill(jobBox, errorBox(message, () => loadJob(id)));
@@ -485,13 +521,12 @@ export function showResults(view, jobId, fileIndex) {
           h(
             "select",
             { onchange: (event) => go(`#/results/${event.target.value}`) },
-            jobs.map((j) =>
-              h(
-                "option",
-                { value: j.id, selected: j.id === selected },
-                `${time(j.created_at)} · ${j.repo.split("/")[1]} · ${j.files.length} file${j.files.length > 1 ? "s" : ""} · ${j.action} · ${words(j.status)}`,
-              ),
-            ),
+            jobs.map((j) => {
+              const entry = h("option", { value: j.id, selected: j.id === selected });
+              entries.set(j.id, entry);
+              relabel(j);
+              return entry;
+            }),
           ),
         ),
       );
