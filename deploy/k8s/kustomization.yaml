@@ -19,4 +19,4 @@ resources:
 images:
   - name: ghcr.io/mrjithendar/moks-rag-api
     newName: ghcr.io/mrjithendar/moks-rag-api
-    newTag: 0f6864b557fac18d25a84789972b30dd8a0b27dc
+    newTag: deec2e3da7d3e90a960c1822a110dee61afbb54b
