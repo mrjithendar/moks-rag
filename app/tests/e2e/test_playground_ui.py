@@ -74,11 +74,15 @@ def _free_port() -> int:
 
 
 @pytest.fixture(scope="module")
-def server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+def docling() -> FakeDocling:
+    return FakeDocling()
+
+
+@pytest.fixture(scope="module")
+def server(tmp_path_factory: pytest.TempPathFactory, docling: FakeDocling) -> Iterator[str]:
     repos = default_repos()
     handbook = repos["acme/handbook"]["branches"]["main"]
     handbook[f"docs/{LONG[:90]}.md"] = b"# a very long file name\n"
-    docling = FakeDocling()
     docling.results = {
         "complex-tables.pdf": recorded("complex-tables"),
         "text.pdf": recorded("text-pdf"),
@@ -344,3 +348,46 @@ def test_empty_and_error_states(server: str, browser: Any) -> None:
     page.get_by_role("link", name="Results").click()
     expect(page.get_by_role("heading", name="Sign in")).to_be_visible()
     context.close()
+
+
+def test_the_job_list_follows_jobs_as_they_finish(
+    server: str, browser: Any, docling: FakeDocling
+) -> None:
+    context = browser.new_context(viewport={"width": 1280, "height": 900})
+    page = context.new_page()
+    _sign_in(page, server)
+    page.get_by_role("button", name="acme/handbook").click()
+    page.get_by_role("button", name="Browse main").click()
+    page.locator("label.file", has_text="README.md").first.get_by_role("checkbox").check()
+    page.get_by_role("button", name="Continue").click()
+    entries = page.get_by_label("Job").locator("option")  # newest first
+
+    def convert() -> None:
+        page.get_by_role("link", name="Convert (1)").click()
+        page.get_by_role("button", name="Test conversion").click()
+
+    docling.delay = 3
+    try:
+        page.get_by_role("button", name="Test conversion").click()
+        expect(entries.nth(0)).to_contain_text("running")
+        # A second job waits for the first and is the one shown: both entries are renamed.
+        convert()
+        expect(entries.nth(0)).to_contain_text("queued")
+        expect(entries.nth(1)).to_contain_text("running")
+        expect(entries.nth(1)).to_contain_text("· done", timeout=15000)
+        expect(entries.nth(0)).to_contain_text("· done", timeout=15000)
+
+        # Showing a finished job while a newer one runs: that one's entry still changes.
+        convert()
+        expect(entries.nth(0)).to_contain_text("running")
+        page.get_by_label("Job").select_option(index=1)
+        expect(page.get_by_text("1 of 1 files")).to_be_visible()
+        expect(entries.nth(0)).to_contain_text("running")
+        # The finished job on screen is not redrawn meanwhile: what is ticked stays ticked.
+        box = page.get_by_role("checkbox", name="Compare README.md")
+        box.evaluate("node => { node.dataset.same = 'yes' }")
+        expect(entries.nth(0)).to_contain_text("· done", timeout=15000)
+        assert box.get_attribute("data-same") == "yes"
+    finally:
+        docling.delay = 0
+        context.close()
