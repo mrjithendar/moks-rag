@@ -17,7 +17,7 @@ set -euo pipefail
 service="${1:-}"
 case "$service" in
   moks-cms)       ns=jithendar; secret=jithendar-com-rag; key=token;            restart="deploy/jithendar-com (and deploy/jithendar-com-worker when it exists) -n jithendar" ;;
-  moks-seo-agent) ns=jithendar; secret=seo-agent-rag;     key=RAG_BEARER_TOKEN; restart="deploy/seo-agent -n jithendar (and, for flow run pods, run jithendar.com scripts/create-flow-runner-secrets.sh)" ;;
+  moks-seo-agent) ns=jithendar; secret=seo-agent-rag;     key=RAG_BEARER_TOKEN; restart="deploy/seo-agent -n jithendar (new flow run pods read the token by themselves)" ;;
   moks-sre-agent) ns=moks-sre;  secret=moks-rag-client;   key=RAG_BEARER_TOKEN; restart="the MOKS api, worker and crewai Deployments in namespace moks-sre" ;;
   open-webui)     ns=rag;       secret=rag-secrets;       key=OPEN_WEBUI_RAG_TOKEN; restart="" ;;
   rag-admin)      ns=rag;       secret=rag-admin-token;   key=token;            restart="" ;;

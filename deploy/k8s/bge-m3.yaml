@@ -239,17 +239,17 @@ spec:
               app: seo-agent
         # jithendar.com's SEO agent as the `seo-agent` container of the site's pods (moks-cms D-105,
         # jithendar.com #31): same namespace and service account (default, admitted by the AuthorizationPolicy below).
-        # The app: seo-agent entry above goes once that Deployment is deleted.
+        # The app: seo-agent entry above stays: that Deployment is the agent service again (moks-cms D-114).
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: jithendar
           podSelector:
             matchLabels:
               app: jithendar-com
-        # jithendar.com's flow run pods (moks-cms D-114, namespace jithendar-runs): news dedupe and reindexing embed.
+        # jithendar.com's flow run pods (moks-cms D-114, in its own namespace): news dedupe and reindexing embed.
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: jithendar-runs
+              kubernetes.io/metadata.name: jithendar
           podSelector:
             matchLabels:
               app: flow-run
@@ -326,7 +326,7 @@ spec:
               - "cluster.local/ns/jithendar/sa/default"
               # jithendar.com's agent service (Ask the Blog) and its flow run pods (moks-cms D-114).
               - "cluster.local/ns/jithendar/sa/seo-agent-manager"
-              - "cluster.local/ns/jithendar-runs/sa/flow-runner"
+              - "cluster.local/ns/jithendar/sa/flow-runner"
               - "cluster.local/ns/moks-sre/sa/moks"
       to:
         - operation:
