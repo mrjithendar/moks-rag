@@ -120,5 +120,7 @@ while IFS=$'\t' read -r secret patch; do
   fi
 done <<< "$patches"
 unset patches
-echo "Restart the site so both containers read their keys: kubectl -n jithendar rollout restart deploy/jithendar-com"
+echo "Restart what reads them: kubectl -n jithendar rollout restart deploy/jithendar-com deploy/seo-agent"
+echo "(and deploy/jithendar-com-worker when it exists). Flow run pods have their own copy: run jithendar.com"
+echo "scripts/create-flow-runner-secrets.sh when namespace jithendar-runs exists."
 echo "Then set the budgets in LiteLLM (team jithendar.com, and Ask the Blog's key at least): https://jithendar.com/llm/ui"
