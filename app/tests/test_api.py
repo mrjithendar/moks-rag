@@ -8,8 +8,10 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import httpx
 from fastapi.testclient import TestClient
 
+from rag_api.docling import DoclingClient
 from rag_api.errors import UpstreamError
 from rag_api.sparse import SparseVectorData
 from tests.conftest import (
@@ -171,6 +173,50 @@ def test_ingest_multipart_pdf_uses_docling(client: TestClient, fakes: dict[str, 
     assert body["parsed_via_docling"] is True
     assert body["chunks_ingested"] >= 1
     assert fakes["docling"].calls[0]["filename"] == "postmortem.pdf"
+
+
+def test_a_file_docling_converts_only_in_part_is_not_indexed(
+    settings: Any, fakes: dict[str, Any]
+) -> None:
+    """The task says success, the result says partial_success: a page is missing from the text."""
+    result: dict[str, Any] = {"status": "success", "document": {"md_content": "All three pages."}}
+
+    def docling(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/async"):
+            return httpx.Response(200, json={"task_id": "t"})
+        if request.url.path.startswith("/v1/status/"):
+            return httpx.Response(200, json={"task_status": "success"})
+        return httpx.Response(200, json=result)
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(docling))
+    real = {**fakes, "docling": DoclingClient(settings, http)}
+    with build_client(settings, real) as client:
+
+        def send() -> Any:
+            return client.post(
+                "/ingest",
+                headers=auth(),
+                data={"collection": "cms_content", "doc_id": "report"},
+                files={"file": ("report.pdf", b"%PDF-1.4", "application/pdf")},
+            )
+
+        assert send().status_code == 200
+        embedded = len(fakes["embeddings"].document_calls)
+        result.update(
+            status="partial_success",
+            document={"md_content": "Page one. Page three."},
+            errors=[{"error_message": "Page 2 failed to parse.", "page_no": 2}],
+        )
+        refused = send()
+        assert refused.status_code == 422
+        assert "only part of the file: page 2" in refused.json()["detail"]
+        assert len(fakes["embeddings"].document_calls) == embedded  # nothing was embedded
+        found = client.post(
+            "/query",
+            headers=auth(),
+            json={"collection": "cms_content", "query": "pages", "include_answer": False},
+        ).json()["sources"]
+        assert [s["text"] for s in found] == ["All three pages."]  # the stored version stays
 
 
 def test_multipart_rejects_bad_chunk_size(client: TestClient) -> None:

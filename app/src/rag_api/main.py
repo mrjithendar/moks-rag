@@ -17,7 +17,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import ValidationError
 
-from rag_api import __version__, metrics
+from rag_api import __version__, metrics, playground
 from rag_api.auth import (
     AccessLogMiddleware,
     AuthDep,
@@ -36,7 +36,7 @@ from rag_api.errors import (
     UpstreamError,
     from_httpx,
 )
-from rag_api.indexer import Indexer, IngestDoc, NoIndexableText
+from rag_api.indexer import Indexer, IngestDoc, NoIndexableText, record_ingest
 from rag_api.llm import DONE, LiteLLMClient, LLMStream
 from rag_api.models import (
     ChatCompletionChoice,
@@ -144,6 +144,7 @@ def create_app(
     qdrant_store: Any = None,
     litellm_client: Any = None,
     reranker: Any = None,
+    github_client: httpx.Client | None = None,
 ) -> FastAPI:
     """Build and wire the FastAPI application (supports dependency injection for tests)."""
     cfg = settings or get_settings()
@@ -177,7 +178,11 @@ def create_app(
                     json.dumps({"event": "qdrant_bootstrap_deferred", "error": type(exc).__name__})
                 )
 
-        yield
+        if cfg.playground_dir:
+            async with playground.running(application, cfg, github_client):
+                yield
+        else:
+            yield
 
         await http_client.aclose()
         if qdrant_store is None:
@@ -192,6 +197,8 @@ def create_app(
     app.state.settings = cfg
     app.state.tokens = tokens
     app.add_middleware(AccessLogMiddleware)
+    if cfg.playground_dir:
+        playground.install(app, cfg)
 
     # --- Error mapping ---
 
@@ -521,21 +528,15 @@ def create_app(
             metrics.INGESTS.labels(**labels, outcome="error").inc()
             raise
 
-        metrics.INGESTS.labels(
-            **labels, outcome="unchanged" if outcome.unchanged else "indexed"
-        ).inc()
-        if not outcome.unchanged:
-            metrics.INGEST_CHUNKS.labels(**labels).inc(outcome.chunks)
-        log_event(
-            "rag_ingest",
-            request_id=principal.request_id,
+        record_ingest(
             service=principal.service_name,
+            metrics_service=principal.metrics_service,
+            request_id=principal.request_id,
             collection=collection,
             doc_id=payload.doc_id,
-            chunks_ingested=outcome.chunks,
-            unchanged=outcome.unchanged,
+            outcome=outcome,
             parsed_via_docling=parsed_via_docling,
-            waited_for_same_document_s=round(waited_s, 3),
+            waited_s=waited_s,
         )
         return IngestResponse(
             doc_id=payload.doc_id,

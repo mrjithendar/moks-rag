@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from rag_api import metrics
+from rag_api.auth import log_event
 from rag_api.chunking import chunk_markdown, embedding_text
 from rag_api.config import Settings
 from rag_api.embeddings import EmbeddingClient
@@ -72,6 +73,35 @@ class IngestOutcome:
 
 class NoIndexableText(ValueError):
     pass
+
+
+def record_ingest(
+    *,
+    service: str,
+    metrics_service: str,
+    request_id: str,
+    collection: str,
+    doc_id: str,
+    outcome: IngestOutcome,
+    parsed_via_docling: bool,
+    waited_s: float,
+) -> None:
+    """Count and log one finished ingest."""
+    labels = {"service": metrics_service, "collection": collection}
+    metrics.INGESTS.labels(**labels, outcome="unchanged" if outcome.unchanged else "indexed").inc()
+    if not outcome.unchanged:
+        metrics.INGEST_CHUNKS.labels(**labels).inc(outcome.chunks)
+    log_event(
+        "rag_ingest",
+        request_id=request_id,
+        service=service,
+        collection=collection,
+        doc_id=doc_id,
+        chunks_ingested=outcome.chunks,
+        unchanged=outcome.unchanged,
+        parsed_via_docling=parsed_via_docling,
+        waited_for_same_document_s=round(waited_s, 3),
+    )
 
 
 class Indexer:

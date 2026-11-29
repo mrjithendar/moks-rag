@@ -15,6 +15,9 @@ automountServiceAccountToken: false
 #   moks-seo-agent  writes seo_intel, reads cms_content (app/moks_rag.py refuses anything else)
 #   moks-sre-agent  writes sre_knowledge (backend/moks/rag/shared.py)
 #   repo-indexer    writes github_repos (src/rag_api/repo_index.py, CronJob repo-index; doc_id "owner/name/path")
+#   rag-playground  signs in to the Docling Playground (https://jithendar.com/rag/playground/) and may index what it
+#                   converts into github_repos ("playground": true; add "repos": ["owner/glob*"] to limit what it
+#                   sees). rag-admin and the shared token may sign in too.
 #   open-webui      reads every collection (the four virtual models)
 #   rag-admin       index versions (/admin/*); issue its token only when needed
 apiVersion: v1
@@ -32,6 +35,7 @@ data:
       "moks-seo-agent": {"read": ["seo_intel", "cms_content"], "write": ["seo_intel"]},
       "moks-sre-agent": {"read": ["sre_knowledge"], "write": ["sre_knowledge"]},
       "repo-indexer": {"read": ["github_repos"], "write": ["github_repos"]},
+      "rag-playground": {"read": ["github_repos"], "write": ["github_repos"], "playground": true},
       "open-webui": {"read": ["*"]},
       "rag-admin": {"read": ["*"], "write": ["*"], "admin": true}
     }
@@ -135,6 +139,30 @@ spec:
               value: ""
             - name: RERANKER_THREADS
               value: ""
+            # --- Docling Playground (README "Docling Playground") ---
+            # Where conversion results are kept; empty turns the playground off.
+            - name: PLAYGROUND_DIR
+              value: /var/lib/rag-playground
+            # The repositories it shows and the token it reads them with: the nightly indexer's (repo-index.yaml).
+            - name: REPO_INDEX_CONFIG
+              value: /etc/repo-index/config.json
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: repo-index-github
+                  key: GITHUB_TOKEN
+                  optional: true
+            # Limits: empty = none (concurrency: empty = one file at a time). The owner sets the numbers.
+            - name: PLAYGROUND_MAX_FILE_BYTES # largest file it converts; a big one needs memory in this pod too
+              value: ""
+            - name: PLAYGROUND_CONVERSION_TIMEOUT_SECONDS # one conversion; empty = DOCLING_TIMEOUT_SECONDS
+              value: ""
+            - name: PLAYGROUND_CONCURRENCY # files converted at once
+              value: ""
+            - name: PLAYGROUND_RETENTION_HOURS # results removed this long after a job finishes
+              value: ""
+            - name: PLAYGROUND_SESSION_HOURS # a sign-in lasts this long; empty = until the browser closes
+              value: ""
             - name: QDRANT_API_KEY
               valueFrom:
                 secretKeyRef:
@@ -186,10 +214,23 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: playground
+              mountPath: /var/lib/rag-playground
+            - name: repo-index
+              mountPath: /etc/repo-index
+              readOnly: true
       volumes:
         - name: tmp
           emptyDir:
             sizeLimit: 256Mi
+        # Playground results: gone when the pod is replaced. No sizeLimit set (add one here when you want it;
+        # exceeding it evicts the pod). PLAYGROUND_RETENTION_HOURS removes old results.
+        - name: playground
+          emptyDir: {}
+        # The indexer's ConfigMap (repo-index.yaml): a change is picked up without a restart.
+        - name: repo-index
+          configMap:
+            name: repo-index
 ---
 apiVersion: v1
 kind: Service

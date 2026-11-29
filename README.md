@@ -45,8 +45,9 @@ moks-rag/
 │   │   ├── rerank.py      # optional int8 cross-encoder (off)
 │   │   ├── metrics.py     # Prometheus
 │   │   ├── repo_index.py  # python -m rag_api.repo_index (CronJob repo-index)
+│   │   ├── playground/    # Docling Playground: API, conversion jobs, web page (static/)
 │   │   └── eval.py        # python -m rag_api.eval
-│   ├── tests/
+│   ├── tests/             # unit and API tests; e2e/ (browser), frontend/ (node), integration/ (live docling)
 │   ├── Dockerfile
 │   ├── pyproject.toml
 │   └── requirements.txt
@@ -300,9 +301,75 @@ python3 scripts/istio/gateway-basic-auth.py   # rebuilds istio-ingress/gateway-b
 
 Until that Secret exists, the gateway keeps `/docling` locked (Terraform refuses to plan without the line), never open. Rerun the script and the apply after changing the password.
 
+To try extraction on files from the GitHub repositories, compare results and index them, use the [Docling Playground](#docling-playground) instead.
+
 Mind what the UI can do: a conversion takes up to the pod's 2 CPUs and 4Gi, so a large PDF slows rag-api's file ingests while it runs; and **URL** sources are fetched from inside the cluster.
 
 How `/docling` works: the `docling-serve` VirtualService in `deploy/k8s/istio-routing.yaml` strips the prefix and sets `Cache-Control: no-store` on everything except the UI's hashed files, so Cloudflare never keeps a converted document; the `docling-serve-ingress` AuthorizationPolicy lets the gateway reach port 5001 only. The UI takes its API address from its own URL (everything before `/ui`), including the status WebSocket, so it needs no patch. `UVICORN_ROOT_PATH=/docling` only fixes the links FastAPI writes (the API docs, the `/ui` redirect); requests still arrive without the prefix, so rag-api's calls are unchanged. CORS is limited to `https://jithendar.com`.
+
+---
+
+## Docling Playground
+
+**https://jithendar.com/rag/playground/** converts files from the connected GitHub repositories with docling-serve, shows what was extracted, and can index it. It is part of rag-api (`app/src/rag_api/playground/`).
+
+**Workflow:** Repository (search, pick a branch) → Files (browse folders, filter by type or name, select one, many or all filtered) → Convert (options) → Results.
+
+| Action | What it does |
+| --- | --- |
+| **Test conversion** | Converts and shows the result. Indexes nothing. |
+| **Convert & index** | Converts, then sends each fully converted file through the ingest pipeline into `github_repos`. Default branch only, at its current head, and never with a page range (either would replace the file's entry with something else). |
+
+**Results:** per file the original's metadata, Markdown (rendered or source), JSON, tables (with merged cells; copy or download CSV), pages and sections, pictures, and the conversion log; duration, progress and errors; Compare puts two results side by side, from one run or two (the same file with OCR on and off, say). Copy and download for every output.
+
+**Options:** OCR on / forced / off; table extraction accurate / fast / off; Markdown and/or JSON output; picture extraction; page range (PDF only).
+
+**Formats:** PDF, DOCX, PPTX, XLSX (and their template/macro variants), HTML, PNG, JPEG, TIFF, BMP, WebP, GIF, Markdown and text, AsciiDoc, CSV, ODT/ODS/ODP, EPUB, EML, WebVTT, LaTeX: what docling-serve 1.39.0 converted when tried here. Legacy Office (.doc, .xls, .ppt), RTF, audio and video are not offered. A file must be what its name says (checked before it is sent to docling).
+
+### Which repositories
+
+The [nightly indexer's](#indexing-the-github-repositories): ConfigMap `repo-index` (`orgs` + `extra_repos` − `exclude_repos`, archived ones left out) and its `GITHUB_TOKEN` (Secret `rag/repo-index-github`). A config change applies without a restart; the repository list is otherwise kept until **Refresh list**. Nothing is cloned: a branch's file listing, and the selected files' contents, through the GitHub API. **Set the token**: without it only public repositories are visible and GitHub allows 60 requests an hour, shared with the indexer.
+
+```bash
+# A fine-grained token with read-only "Contents" on the repositories (needed for private ones).
+kubectl -n rag create secret generic repo-index-github --from-literal=GITHUB_TOKEN=<token>
+kubectl -n rag rollout restart deploy/rag-api
+```
+
+### Signing in
+
+```bash
+scripts/issue-service-token.sh rag-playground      # Secret rag/rag-playground-token; restarts rag-api
+kubectl -n rag get secret rag-playground-token -o jsonpath='{.data.token}' | base64 -d | pbcopy
+```
+
+Paste the token on the playground's sign-in page. `rag-admin` and the shared token may sign in too; any other service needs `"playground": true` in the access policy (ConfigMap `rag-api-access`), and `"repos": ["mrjithendar/moks-*"]` limits which repositories it sees (empty = every connected one). Indexing also needs write on `github_repos`. Scripts may call `/playground/api/…` with `Authorization: Bearer <token>` instead of a session.
+
+The browser gets an HttpOnly, Secure, SameSite=Strict cookie for `/rag/playground` only, signed with a key derived from the token: the token is not stored in the browser, and rotating it ends its sessions. Every answer is `Cache-Control: no-store` (Cloudflare caches by URL alone) with a strict Content-Security-Policy. Extracted text is untrusted: it is shown as text, never as HTML, and remote pictures are not loaded. GitHub and docling-serve are only ever called by rag-api. Note that jithendar.com is one origin shared with other tools: a script injected into any of them could use an open playground session.
+
+### What indexing stores, and the nightly run
+
+One document per file, with the indexer's own `doc_id` (`owner/name/path`), title and URL, so a file is never stored twice. Metadata: `repo`, `path`, `branch`, `commit_sha`, `blob_sha`, `url`, `filename`, `mime`, `size_bytes`, `pages`, `converter`, `conversion_ocr`, `conversion_tables`, `conversion_id`, `indexed_via: "playground"`. Indexing the same file content with the same options again embeds nothing (`unchanged`); the file list shows `indexed` or `changed since indexed`.
+
+The nightly run **keeps** a playground conversion while the file is unchanged on the default branch, even if its globs do not match the file (or it is over `max_file_bytes`). When the file changes, the run converts it again its usual way (default docling options, not the ones chosen in the playground; index it again from the playground to apply those). When the file is removed, or its repository leaves the config, the entry is deleted. `repo_index_repo` log lines count `kept`.
+
+### Limits, clean-up and operation
+
+Set these in `deploy/k8s/rag-api.yaml`; empty means no limit. The page states which are in force.
+
+| Variable | Meaning |
+| --- | --- |
+| `PLAYGROUND_MAX_FILE_BYTES` | larger files are listed apart and refused. GitHub's API itself stops at 100 MB. |
+| `PLAYGROUND_CONVERSION_TIMEOUT_SECONDS` | one conversion (also sent to docling as its `document_timeout`); empty = `DOCLING_TIMEOUT_SECONDS` |
+| `PLAYGROUND_CONCURRENCY` | files converted at once; empty = one at a time |
+| `PLAYGROUND_RETENTION_HOURS` | results removed this long after their job finishes; empty = until deleted by hand or the pod is replaced |
+| `PLAYGROUND_SESSION_HOURS` | how long a sign-in lasts; empty = until the browser closes |
+| `PLAYGROUND_DIR` | where results are kept; empty turns the playground off |
+
+- **Memory:** rag-api holds a file while it is sent and its whole result while it is read, inside its 768Mi limit, beside chat and ingests. A large document with pictures could get the pod OOM-killed: set `PLAYGROUND_MAX_FILE_BYTES` before converting big files. Not measured.
+- Source files are never written to disk. Results live in an `emptyDir`; issuing a token or a deploy replaces the pod, and with it the results.
+- rag-api runs **one replica**; jobs belong to its process. A job cut off by a restart shows as `interrupted`.
+- Cancel stops waiting for docling; docling-serve still finishes the file it already has.
 
 ---
 
@@ -527,6 +594,8 @@ The chat model **`mrjithendar-repos`** answers from the documentation of the Git
 3. Each file is one document, `doc_id` `owner/name/path`, sent to rag-api one at a time: text as text, PDF/DOCX/PPTX as an upload that rag-api converts with docling-serve. Its metadata has `repo`, `path`, `branch`, `url` (the file on GitHub) and `blob_sha`, so an unchanged file is answered `unchanged` without embedding anything, and answers can link to the file.
 4. Then it deletes what is gone: files removed from a repository or no longer matching, and every document of a repository that was deleted, archived or excluded. Nothing is deleted when listing GitHub failed or a repository could not be read.
 
+Files indexed by hand in the [Docling Playground](#docling-playground) are an exception: their conversion is kept while the file is unchanged.
+
 On 2026-11-26 that was 11 repositories, 419 files, 3.6 MB of text (one PDF); the first run embeds all of it, later runs only what changed.
 
 **Adding or removing repositories and files:** edit the `config.json` in ConfigMap `repo-index` (PR, or `kubectl -n rag edit configmap repo-index`):
@@ -557,7 +626,7 @@ Each repository logs a `repo_index_repo` line (files, indexed, unchanged, reject
 
 | Endpoint | Scope | Notes |
 | --- | --- | --- |
-| `POST /ingest` | write on `collection` | JSON or multipart (`file` via docling-serve). **`doc_id` is required**: sending the same `doc_id` again replaces the document. The answer has `unchanged: true` when the stored version was identical (nothing embedded or written). A chunk too long for bge-m3's context is refused with 422 instead of being embedded from its start only. |
+| `POST /ingest` | write on `collection` | JSON or multipart (`file` via docling-serve). **`doc_id` is required**: sending the same `doc_id` again replaces the document. The answer has `unchanged: true` when the stored version was identical (nothing embedded or written). A chunk too long for bge-m3's context is refused with 422 instead of being embedded from its start only. A file docling-serve does not convert completely (a page it cannot parse, a document timeout) is refused with 422 too: nothing is indexed and a stored version stays. |
 | `DELETE /documents/{doc_id}?collection=…` | write | **`collection` is required** (`all` = every collection the caller may write). `doc_id` may contain `/`. Also `DELETE /documents?doc_id=…&collection=…`. |
 | `POST /documents/list` | read | `{collection, filters}` → `{doc_ids}`: every stored doc_id, or those whose metadata matches every filter exactly (a syncing caller finds what it no longer has). |
 | `POST /query` | read | Each source has `score` (rank fusion: orders one answer only), **`dense_score`** (cosine similarity, comparable across queries) and `rerank_score` when the reranker ran. `min_dense_score` drops chunks below a cosine floor. `filters` match payload fields exactly (not `text` or `document*`; the first filter on a field indexes it). `model` must be `DEFAULT_LLM_MODEL` or `FAST_LLM_MODEL`. |
@@ -570,7 +639,7 @@ Errors name the dependency that failed: `503` unreachable, `504` too slow, `429`
 
 ## Access: per-service tokens
 
-Every caller can get its own token, limited by the access policy in `deploy/k8s/rag-api.yaml` (ConfigMap `rag-api-access`): `moks-cms` writes `cms_content`; `moks-seo-agent` writes `seo_intel` and reads `cms_content`; `moks-sre-agent` writes `sre_knowledge`; `repo-indexer` writes `github_repos`; `open-webui` reads everything; `rag-admin` may use `/admin/*`. With its own token, a caller's logs and metrics carry the token's service, whatever `X-Service-Name` says.
+Every caller can get its own token, limited by the access policy in `deploy/k8s/rag-api.yaml` (ConfigMap `rag-api-access`): `moks-cms` writes `cms_content`; `moks-seo-agent` writes `seo_intel` and reads `cms_content`; `moks-sre-agent` writes `sre_knowledge`; `repo-indexer` writes `github_repos`; `rag-playground` signs in to the Docling Playground and writes `github_repos`; `open-webui` reads everything; `rag-admin` may use `/admin/*`. With its own token, a caller's logs and metrics carry the token's service, whatever `X-Service-Name` says.
 
 The 0.1.0 shared `RAG_BEARER_TOKEN` keeps full access while `RAG_SHARED_TOKEN_ENABLED` is `"true"`, so nothing breaks during the move. To move one caller (no code change in the caller: each one already reads its token from its own Secret):
 
@@ -580,6 +649,7 @@ scripts/issue-service-token.sh moks-seo-agent   # Secret jithendar/seo-agent-rag
 scripts/issue-service-token.sh moks-sre-agent   # Secret moks-sre/moks-rag-client (RAG_BEARER_TOKEN)
 scripts/issue-service-token.sh open-webui       # rag-secrets OPEN_WEBUI_RAG_TOKEN
 scripts/issue-service-token.sh repo-indexer     # Secret rag/repo-indexer-rag (RAG_BEARER_TOKEN), for CronJob repo-index
+scripts/issue-service-token.sh rag-playground   # Secret rag/rag-playground-token (key token), to sign in to the Docling Playground
 ```
 
 Then restart the caller it names and check rag-api's log lines show `"auth": "service-token"` for it. When no request uses `"auth": "shared-token"` any more, set `RAG_SHARED_TOKEN_ENABLED` to `"false"` in `deploy/k8s/rag-api.yaml`. Open WebUI keeps its connection key in its database once it was saved in Admin → Settings → Connections; then paste the new token there too.
@@ -663,7 +733,19 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 ruff check src tests
 pytest -v
+node --test tests/frontend/*.test.mjs    # the playground's JavaScript (no packages)
 ```
+
+The playground's other tests:
+
+```bash
+pip install -e ".[dev,e2e]" && playwright install chromium   # or have Google Chrome installed
+pytest tests/e2e                                             # the whole workflow in a browser, phone and desktop
+kubectl -n rag port-forward deploy/docling-serve 15001:5001 &
+DOCLING_IT_URL=http://127.0.0.1:15001 pytest tests/integration -s   # the sample documents on the real docling-serve
+```
+
+The sample documents (`tests/fixtures/documents`: text, scanned and complex-table PDFs, DOCX, PPTX, XLSX, HTML, PNG, JPEG) are written by `tests/integration/make_documents.py`; `tests/fixtures/docling` are real docling-serve 1.39.0 answers.
 
 The tests run a real `QdrantStore` on qdrant-client's in-memory mode (no server). In-memory Qdrant ignores payload indexes, so index behaviour is only exercised on the cluster.
 

@@ -66,6 +66,12 @@ class Principal:
     write: frozenset[str] = field(default_factory=frozenset)
     admin: bool = False
     shared_token: bool = False
+    playground: bool = False
+    repos: tuple[str, ...] = ()  # playground repository globs; empty = every connected repository
+
+    @property
+    def can_playground(self) -> bool:
+        return self.playground or self.admin
 
     @property
     def service_name(self) -> str:
@@ -120,6 +126,10 @@ class TokenRegistry:
         for service, token in settings.rag_service_tokens.items():
             holders.setdefault(token, []).append(service)
         for service, token in settings.rag_service_tokens.items():
+            if service == SHARED_TOKEN_SERVICE:
+                # It names the shared token's full access: a service must not inherit that.
+                self.problems.append(f"service name {service!r} is reserved; its token is ignored")
+                continue
             if not _SERVICE_NAME.match(service):
                 self.problems.append(f"service name {service!r} is not [A-Za-z0-9._-]{{1,64}}")
                 continue
@@ -153,16 +163,22 @@ class TokenRegistry:
             if hmac.compare_digest(presented_bytes, token):
                 owner = service
         if owner is not None:
-            rule = self._policy.get(owner, AccessRule())
-            return Principal(
-                service=owner,
-                claimed_service=claimed,
-                request_id=request_id,
-                read=frozenset(rule.read) | frozenset(rule.write),
-                write=frozenset(rule.write),
-                admin=rule.admin,
-            )
+            return self.principal_of(owner, claimed, request_id)
         if self._shared and hmac.compare_digest(presented_bytes, self._shared.encode()):
+            return self.principal_of(SHARED_TOKEN_SERVICE, claimed, request_id)
+        return None
+
+    def token_of(self, service: str) -> str | None:
+        """The token `service` signs in with today, if it has one."""
+        if service == SHARED_TOKEN_SERVICE:
+            return self._shared or None
+        return next((t.decode() for t, s in self._tokens if s == service), None)
+
+    def principal_of(self, service: str, claimed: str, request_id: str) -> Principal | None:
+        """What `service` may do now; None when it no longer has a token."""
+        if self.token_of(service) is None:
+            return None
+        if service == SHARED_TOKEN_SERVICE:
             everything = frozenset({"*"})
             return Principal(
                 service=SHARED_TOKEN_SERVICE,
@@ -173,7 +189,17 @@ class TokenRegistry:
                 admin=True,
                 shared_token=True,
             )
-        return None
+        rule = self._policy.get(service, AccessRule())
+        return Principal(
+            service=service,
+            claimed_service=claimed,
+            request_id=request_id,
+            read=frozenset(rule.read) | frozenset(rule.write),
+            write=frozenset(rule.write),
+            admin=rule.admin,
+            playground=rule.playground,
+            repos=tuple(rule.repos),
+        )
 
 
 def request_id_of(request: Request) -> str:

@@ -291,6 +291,74 @@ def test_files_over_max_file_bytes_are_skipped() -> None:
     assert "mrjithendar/moks-rag/docs/spec.pdf" in {d["doc_id"] for d in rag.ingests}
 
 
+def by_hand(repo: str, path: str, content: bytes) -> dict[str, Any]:
+    """What the Docling Playground stores: the same doc_id, marked."""
+    return {"repo": repo, "path": path, "blob_sha": blob_sha(content), "indexed_via": "playground"}
+
+
+def test_a_playground_conversion_is_kept_while_its_file_is_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sheet = b"PK not really a spreadsheet, and longer than the limit" * 2
+    branch = "mrjithendar/moks-rag/main"
+    monkeypatch.setitem(TARBALLS, branch, {**TARBALLS[branch], "data/sheet.xlsx": sheet})
+    readme = TARBALLS[branch]["README.md"]
+    gh, rag = FakeGitHub(), FakeRag()
+    repo = "mrjithendar/moks-rag"
+    rag.docs = {
+        f"{repo}/README.md": by_hand(repo, "README.md", readme),  # matched by the globs
+        f"{repo}/data/sheet.xlsx": by_hand(repo, "data/sheet.xlsx", sheet),  # not matched
+    }
+    cfg = Config.from_json(json.dumps({**CONFIG, "max_file_bytes": 60}))
+    totals = run(*clients(gh, rag), cfg)
+    sent = {d["doc_id"] for d in rag.ingests}
+    assert f"{repo}/README.md" not in sent and f"{repo}/data/sheet.xlsx" not in sent
+    assert totals.kept == 2 and totals.failed == 0
+    assert not {f"{repo}/README.md", f"{repo}/data/sheet.xlsx"} & set(rag.deleted)
+
+
+def test_a_changed_playground_file_is_converted_again_and_a_removed_one_deleted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    branch = "mrjithendar/moks-rag/main"
+    monkeypatch.setitem(TARBALLS, branch, {**TARBALLS[branch], "data/sheet.xlsx": b"new cells"})
+    gh, rag = FakeGitHub(), FakeRag()
+    repo = "mrjithendar/moks-rag"
+    rag.docs = {
+        f"{repo}/README.md": by_hand(repo, "README.md", b"the old text"),
+        f"{repo}/data/sheet.xlsx": by_hand(repo, "data/sheet.xlsx", b"old cells"),
+        f"{repo}/gone.png": by_hand(repo, "gone.png", b"deleted from git"),
+    }
+    totals = run(*clients(gh, rag), Config.from_json(json.dumps(CONFIG)))
+    sent = {d["doc_id"]: d["metadata"] for d in rag.ingests}
+    # Matched by the globs: the ordinary nightly document again, no longer marked.
+    assert "indexed_via" not in sent[f"{repo}/README.md"]
+    # Not matched: converted again, and still marked so the next run does not delete it.
+    assert sent[f"{repo}/data/sheet.xlsx"]["indexed_via"] == "playground"
+    assert sent[f"{repo}/data/sheet.xlsx"]["blob_sha"] == blob_sha(b"new cells")
+    assert f"{repo}/gone.png" in rag.deleted and totals.kept == 0
+
+    again = run(*clients(gh, rag), Config.from_json(json.dumps(CONFIG)))
+    assert again.kept == 1 and f"{repo}/data/sheet.xlsx" not in rag.deleted
+
+
+def test_a_repo_is_left_alone_when_its_playground_documents_cannot_be_listed() -> None:
+    gh, rag = FakeGitHub(), FakeRag()
+    rag.docs = {"mrjithendar/moks-rag/old.md": stored("mrjithendar/moks-rag", "old.md")}
+    listing = rag.handler
+
+    def broken(request: httpx.Request) -> httpx.Response:
+        if b'"indexed_via"' in request.content and b"moks-rag" in request.content:
+            return httpx.Response(503, json={"detail": "qdrant unavailable"})
+        return listing(request)
+
+    rag.handler = broken  # type: ignore[method-assign]
+    totals = run(*clients(gh, rag), Config.from_json(json.dumps(CONFIG)))
+    assert totals.failed == 1 and "playground documents" in totals.errors[0]
+    assert not any(d["doc_id"].startswith("mrjithendar/moks-rag/") for d in rag.ingests)
+    assert "mrjithendar/moks-rag/old.md" in rag.docs
+
+
 def test_main_refuses_a_missing_token_or_config(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
