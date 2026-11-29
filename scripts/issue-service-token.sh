@@ -22,8 +22,9 @@ case "$service" in
   open-webui)     ns=rag;       secret=rag-secrets;       key=OPEN_WEBUI_RAG_TOKEN; restart="" ;;
   rag-admin)      ns=rag;       secret=rag-admin-token;   key=token;            restart="" ;;
   repo-indexer)   ns=rag;       secret=repo-indexer-rag;  key=RAG_BEARER_TOKEN; restart="" ;;
+  rag-playground) ns=rag;       secret=rag-playground-token; key=token;         restart="" ;;
   *)
-    echo "usage: $0 <moks-cms|moks-seo-agent|moks-sre-agent|open-webui|rag-admin|repo-indexer>" >&2
+    echo "usage: $0 <moks-cms|moks-seo-agent|moks-sre-agent|open-webui|rag-admin|repo-indexer|rag-playground>" >&2
     exit 2
     ;;
 esac

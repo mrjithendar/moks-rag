@@ -1,6 +1,8 @@
 name: Build and Deploy rag-api
 
-# test           → every run: ruff (lint + format) and pytest.
+# test           → every run: ruff (lint + format), pytest (the playground's browser tests included, in Chromium)
+#                  and the playground's JavaScript tests (node --test). The live docling-serve tests
+#                  (tests/integration) skip: CI cannot reach the cluster.
 # image-check    → pull requests: build the image (nothing pushed) next to the tests, so a broken Dockerfile or a model
 #                  download whose sha256 no longer matches fails before merge instead of after it.
 # build-and-push → pushes to main (and manual runs on main), after `test`: push ghcr.io/<owner>/moks-rag-api:<sha>
@@ -37,7 +39,7 @@ jobs:
   test:
     name: Lint and Test rag-api
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: app
@@ -54,7 +56,9 @@ jobs:
           cache-dependency-path: app/pyproject.toml
 
       - name: Install dependencies
-        run: pip install --quiet -e ".[dev]"
+        run: |
+          pip install --quiet -e ".[dev,e2e]"
+          playwright install --with-deps chromium
 
       - name: Ruff lint and format check
         run: |
@@ -62,7 +66,13 @@ jobs:
           ruff format --check src tests
 
       - name: pytest
+        env:
+          PLAYGROUND_E2E_REQUIRED: "1" # a missing browser fails instead of skipping
         run: pytest -q
+
+      # The runner image's Node; the playground's scripts need no packages.
+      - name: Playground JavaScript tests
+        run: node --test tests/frontend/*.test.mjs
 
   image-check:
     name: Build Container Image (PR check)

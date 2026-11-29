@@ -90,6 +90,10 @@ class AccessRule(BaseModel):
     read: list[str] = Field(default_factory=list)
     write: list[str] = Field(default_factory=list)
     admin: bool = False
+    # May sign in to the Docling Playground (admin implies it), and which repositories it shows the
+    # service: "owner/name" globs such as "mrjithendar/*". Empty = every connected repository.
+    playground: bool = False
+    repos: list[str] = Field(default_factory=list)
 
 
 class Settings(BaseSettings):
@@ -187,6 +191,38 @@ class Settings(BaseSettings):
         default=None,
         ge=1,
         description="Largest /ingest request body accepted (empty = no limit)",
+    )
+
+    # --- Docling Playground (playground/), off until PLAYGROUND_DIR is set ---
+    playground_dir: str = Field(
+        default="",
+        description="Writable directory for conversion results (empty = playground off)",
+    )
+    repo_index_config: str = Field(
+        default="",
+        description="The repository indexer's config file: the repositories the playground shows",
+    )
+    github_token: str = Field(default="", description="The repository indexer's GitHub token")
+    playground_max_file_bytes: int | None = Field(
+        default=None, ge=1, description="Largest file the playground converts (empty = no limit)"
+    )
+    playground_conversion_timeout_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        description="One playground conversion (empty = DOCLING_TIMEOUT_SECONDS)",
+    )
+    playground_concurrency: int | None = Field(
+        default=None, ge=1, description="Files converted at once (empty = one at a time)"
+    )
+    playground_retention_hours: float | None = Field(
+        default=None,
+        gt=0,
+        description="Finished results are removed after this (empty = until deleted by hand)",
+    )
+    playground_session_hours: float | None = Field(
+        default=None,
+        gt=0,
+        description="How long a sign-in lasts (empty = until the browser closes)",
     )
 
     # --- Reranker (rerank.py), off by default ---

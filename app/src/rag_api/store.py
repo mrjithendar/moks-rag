@@ -487,6 +487,46 @@ class QdrantStore:
                     break
         return sorted(found)
 
+    async def document_fields(
+        self,
+        logical: str,
+        filters: dict[str, str | int | float | bool],
+        fields: tuple[str, ...],
+    ) -> dict[str, dict[str, Any]]:
+        """These payload fields of each stored document whose payload matches every filter, read
+        from the newest version's chunk 0, by doc_id.
+        """
+        from qdrant_client import models
+
+        must: list[Any] = [
+            models.FieldCondition(key="chunk_index", match=models.MatchValue(value=0)),
+            *self._filter(filters).must,
+        ]
+        found: dict[str, dict[str, Any]] = {}
+        newest: dict[str, int] = {}
+        for physical in await self.write_targets(logical):
+            await self._ensure_filter_indexes(physical, filters)
+            offset: Any = None
+            while True:
+                points, offset = await self._client.scroll(
+                    collection_name=physical,
+                    scroll_filter=models.Filter(must=must),
+                    limit=_SCROLL_PAGE,
+                    offset=offset,
+                    with_payload=["doc_id", "ingest_ts", *fields],
+                    with_vectors=False,
+                )
+                for p in points:
+                    payload = p.payload or {}
+                    doc_id = str(payload.get("doc_id") or "")
+                    ts = int(payload.get("ingest_ts") or 0)
+                    if doc_id and ts >= newest.get(doc_id, -1):
+                        newest[doc_id] = ts
+                        found[doc_id] = {k: payload.get(k) for k in fields}
+                if offset is None:
+                    break
+        return found
+
     async def iter_documents(self, physical: str) -> AsyncIterator[StoredDocument]:
         """Every stored source document (chunk 0 with its `document` payload), newest version per
         doc_id.

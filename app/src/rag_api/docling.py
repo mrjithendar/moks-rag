@@ -7,15 +7,18 @@ DOCLING_TIMEOUT_SECONDS bounds the whole conversion (empty = no limit).
 
 A task can end "success" while the conversion did not: the result has its own status, and
 "partial_success" (a page docling could not parse, a document timeout) still carries the text of
-the other pages. Only a result that is itself "success" is used, so a part of a file is never
-indexed as the whole of it.
+the other pages. /ingest (parse_file) uses only a result that is itself "success", so a part of a
+file is never indexed as the whole of it. The playground chooses the options and reads the whole
+result (convert), status included, to show what happened.
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import time
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -103,6 +106,34 @@ class DoclingClient:
         content_type: str | None = None,
     ) -> str:
         """Convert one file to Markdown text."""
+        payload = await self.convert(
+            filename, content, content_type, {"to_formats": "md"}, timeout=self._timeout
+        )
+        _check_result(payload)
+        markdown = _extract_markdown(payload)
+        if not markdown:
+            raise DocumentConversionFailed("docling-serve returned no text for the file")
+        return markdown
+
+    async def version(self) -> dict[str, str]:
+        """docling-serve's own component versions."""
+        with upstream(DEPENDENCY):
+            resp = await self._client.get(f"{self._base_url}/version")
+            resp.raise_for_status()
+            body = resp.json()
+        return {str(k): str(v) for k, v in body.items()} if isinstance(body, dict) else {}
+
+    async def convert(
+        self,
+        filename: str,
+        content: bytes,
+        content_type: str | None,
+        options: dict[str, Any],
+        *,
+        timeout: float | None,
+        on_status: Callable[[str, int | None], None] | None = None,
+    ) -> dict[str, Any]:
+        """Convert one file with these form fields and return the body of /v1/result."""
         started = time.monotonic()
         files = {
             "files": (filename or "document", content, content_type or "application/octet-stream")
@@ -111,7 +142,7 @@ class DoclingClient:
             resp = await self._client.post(
                 f"{self._base_url}/v1/convert/file/async",
                 files=files,
-                data={"to_formats": "md"},
+                data=options,
             )
             resp.raise_for_status()
             task_id = resp.json().get("task_id")
@@ -119,10 +150,10 @@ class DoclingClient:
                 raise UpstreamError(DEPENDENCY, "accepted the file but returned no task_id")
 
             while True:
-                if self._timeout is not None and time.monotonic() - started > self._timeout:
+                if timeout is not None and time.monotonic() - started > timeout:
                     raise UpstreamError(
                         DEPENDENCY,
-                        f"conversion did not finish within {self._timeout:g} s",
+                        f"conversion did not finish within {timeout:g} s",
                         kind="timeout",
                     )
                 poll = await self._client.get(
@@ -132,6 +163,9 @@ class DoclingClient:
                 poll.raise_for_status()
                 status = poll.json()
                 task_status = str(status.get("task_status") or "")
+                if on_status is not None:
+                    position = status.get("task_position")
+                    on_status(task_status, position if isinstance(position, int) else None)
                 if task_status in _DONE:
                     break
                 if task_status in _FAILED:
@@ -142,11 +176,7 @@ class DoclingClient:
 
             result = await self._client.get(f"{self._base_url}/v1/result/{task_id}")
             result.raise_for_status()
-            payload = result.json()
+            # A large document's result is megabytes of JSON: parsed off the event loop.
+            payload = await asyncio.to_thread(result.json)
 
-        if isinstance(payload, dict):
-            _check_result(payload)
-        markdown = _extract_markdown(payload) if isinstance(payload, dict) else None
-        if not markdown:
-            raise DocumentConversionFailed("docling-serve returned no text for the file")
-        return markdown
+        return payload if isinstance(payload, dict) else {}

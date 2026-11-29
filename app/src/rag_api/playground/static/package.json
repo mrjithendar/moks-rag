@@ -1,0 +1,5 @@
+{
+  "type": "module",
+  "private": true,
+  "description": "Not a package: tells Node these files are ES modules, for tests/frontend."
+}

@@ -22,6 +22,11 @@ bge-m3 needs; rag-api makes a resend wait for the first one, so nothing is embed
   an upload, which rag-api converts with docling-serve. Nothing in a document changes unless the
   file does, so rag-api answers "unchanged" without embedding.
 
+Documents indexed by hand in the Docling Playground (metadata `indexed_via: "playground"`, same
+doc_id) keep their conversion while the file's blob is unchanged, whatever the globs and
+max_file_bytes say. When the file changes it is converted again the usual way; one the globs do not
+match stays marked, so later runs keep it fresh instead of deleting it.
+
 Afterwards, documents the run no longer found are deleted: files removed or newly excluded in a
 repository that was read completely, and every document of a repository that is gone (deleted,
 archived, excluded). Nothing is deleted when listing a GitHub org failed, or when a repository's
@@ -56,6 +61,8 @@ logger = logging.getLogger("rag_api.repo_index")
 
 COLLECTION = "github_repos"
 SERVICE = "repo-indexer"
+# Metadata `indexed_via` of a document indexed by hand in the Docling Playground.
+PLAYGROUND = "playground"
 TEXT_EXTENSIONS = frozenset({".md", ".mdx", ".markdown", ".rst", ".txt", ".adoc"})
 GITHUB_API = "https://api.github.com"
 CODELOAD = "https://codeload.github.com"
@@ -165,6 +172,8 @@ class Matcher:
 class Repo:
     full_name: str  # owner/name
     branch: str
+    private: bool = False
+    description: str = ""
 
     @property
     def name(self) -> str:
@@ -172,7 +181,10 @@ class Repo:
 
 
 class GitHubError(Exception):
-    pass
+    def __init__(self, message: str, status: int | None = None, rate_limited: bool = False) -> None:
+        super().__init__(message)
+        self.status = status  # GitHub's HTTP status; None when it did not answer
+        self.rate_limited = rate_limited
 
 
 class GitHub:
@@ -190,11 +202,16 @@ class GitHub:
         except httpx.HTTPError as exc:
             raise GitHubError(f"{url}: {type(exc).__name__}") from exc
         if resp.status_code != 200:
-            hint = ""
-            if resp.status_code in (403, 429) and resp.headers.get("x-ratelimit-remaining") == "0":
-                hint = " (API rate limit; set GITHUB_TOKEN)"
-            raise GitHubError(f"{url}: HTTP {resp.status_code}{hint}")
+            raise self._error(url, resp)
         return resp.json(), resp
+
+    @staticmethod
+    def _error(url: str, resp: httpx.Response) -> GitHubError:
+        limited = resp.status_code in (403, 429) and (
+            resp.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in resp.headers
+        )
+        hint = " (API rate limit; set GITHUB_TOKEN)" if limited else ""
+        return GitHubError(f"{url}: HTTP {resp.status_code}{hint}", resp.status_code, limited)
 
     def org_repos(self, org: str) -> list[dict[str, Any]]:
         url: str | None = f"{GITHUB_API}/orgs/{quote(org)}/repos?per_page=100&type=all"
@@ -214,10 +231,15 @@ class GitHub:
         return data
 
     def files(
-        self, repo: Repo, wants: Matcher, max_bytes: int | None
+        self,
+        repo: Repo,
+        wants: Matcher,
+        max_bytes: int | None,
+        always: frozenset[str] = frozenset(),
     ) -> Iterator[tuple[str, bytes]]:
         """(path, content) of each wanted regular file of the default branch, from one tarball
-        streamed from codeload (nothing written to disk)."""
+        streamed from codeload (nothing written to disk). Paths in `always` are yielded whatever
+        the globs and max_bytes say."""
         url = f"{CODELOAD}/{repo.full_name}/tar.gz/{quote(repo.branch, safe='')}"
         try:
             with self._client.stream("GET", url) as resp:
@@ -229,9 +251,9 @@ class GitHub:
                         if not member.isfile():
                             continue
                         _, _, path = member.name.partition("/")  # "<name>-<branch>/<path>"
-                        if not path or not wants.wants(path):
+                        if not path or not (path in always or wants.wants(path)):
                             continue
-                        if max_bytes is not None and member.size > max_bytes:
+                        if path not in always and max_bytes is not None and member.size > max_bytes:
                             emit(
                                 logger,
                                 "repo_index_file_skipped",
@@ -289,7 +311,10 @@ def _add(found: dict[str, Repo], data: dict[str, Any], cfg: Config) -> None:
     if full_name.lower() in cfg.exclude_repos:
         return
     found[full_name.lower()] = Repo(
-        full_name=full_name, branch=str(data.get("default_branch") or "main")
+        full_name=full_name,
+        branch=str(data.get("default_branch") or "main"),
+        private=bool(data.get("private")),
+        description=str(data.get("description") or ""),
     )
 
 
@@ -396,6 +421,7 @@ class Totals:
     files: int = 0
     indexed: int = 0
     unchanged: int = 0
+    kept: int = 0  # playground conversions left as they are
     rejected: int = 0
     failed: int = 0
     deleted: int = 0
@@ -409,9 +435,23 @@ class Totals:
 def index_repo(github: GitHub, rag: RagApi, cfg: Config, repo: Repo, totals: Totals) -> None:
     matcher = Matcher.for_repo(cfg, repo.full_name)
     started = time.monotonic()
-    counts = {"files": 0, "indexed": 0, "unchanged": 0, "rejected": 0, "failed": 0, "deleted": 0}
+    counts = dict.fromkeys(
+        ("files", "indexed", "unchanged", "kept", "rejected", "failed", "deleted"), 0
+    )
+    prefix = f"{repo.full_name}/"
     try:
-        files = list(github.files(repo, matcher, cfg.max_file_bytes))
+        by_hand = {
+            d
+            for d in rag.list_doc_ids({"repo": repo.full_name, "indexed_via": PLAYGROUND})
+            if d.startswith(prefix)
+        }
+    except RagError as exc:
+        # Without the list, this run could overwrite or delete them: leave the repository alone.
+        totals.fail(f"{repo.full_name}: listing playground documents: {exc}")
+        return
+    pinned = frozenset(d.removeprefix(prefix) for d in by_hand)
+    try:
+        files = list(github.files(repo, matcher, cfg.max_file_bytes, pinned))
     except GitHubError as exc:
         totals.fail(f"{repo.full_name}: {exc}")
         emit(
@@ -426,6 +466,26 @@ def index_repo(github: GitHub, rag: RagApi, cfg: Config, repo: Repo, totals: Tot
     for path, content in files:
         doc = document(repo, path, content)
         counts["files"] += 1
+        if path in pinned:
+            try:
+                same = doc["doc_id"] in rag.list_doc_ids(
+                    {
+                        "repo": repo.full_name,
+                        "indexed_via": PLAYGROUND,
+                        "blob_sha": doc["metadata"]["blob_sha"],
+                    }
+                )
+            except RagError as exc:
+                seen.add(doc["doc_id"])
+                counts["failed"] += 1
+                totals.errors.append(f"{doc['doc_id']}: {exc}")
+                continue
+            if same:
+                seen.add(doc["doc_id"])
+                counts["kept"] += 1
+                continue
+            if not matcher.wants(path):
+                doc["metadata"]["indexed_via"] = PLAYGROUND
         text = content.decode("utf-8", errors="replace") if is_text(path) else None
         if text is not None and not text.strip():
             counts["rejected"] += 1  # empty: not kept, so a stored older version is deleted below
@@ -524,6 +584,7 @@ def _summary(totals: Totals, started: float) -> dict[str, Any]:
         "files": totals.files,
         "indexed": totals.indexed,
         "unchanged": totals.unchanged,
+        "kept": totals.kept,
         "rejected": totals.rejected,
         "failed": totals.failed,
         "deleted": totals.deleted,
