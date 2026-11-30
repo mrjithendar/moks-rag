@@ -2,8 +2,11 @@ name: Deploy ArgoCD Applications
 
 # validate → pull requests touching deploy/: the Argo CD files parse and the Kustomize stack (deploy/k8s) renders.
 # deploy   → pushes to main touching deploy/argocd/ (and manual runs on main): apply the AppProject and the two
-#            Applications with ServiceAccount argocd/github-rag-argocd-deployer (deploy/argocd/ci-rbac.yaml; vars
-#            K8S_API_SERVER, K8S_CA_DATA, secret K8S_ARGOCD_TOKEN), then refresh them and report their status.
+#            Applications to the Contabo k3s cluster with ServiceAccount argocd/github-rag-argocd-deployer
+#            (deploy/argocd/ci-rbac.yaml), through an SSH tunnel (.github/actions/contabo-k3s-api), then refresh them
+#            and report their status. Secrets CONTABO_K3S_SSH_KEY, CONTABO_K3S_SSH_HOST, CONTABO_K3S_CA_DATA and
+#            CONTABO_K3S_ARGOCD_TOKEN are written here by mrjithendar/k8s-deployments → Actions → Contabo k3s CI access
+#            (contabo-k3s/ci-access.yml there), which also applies ci-rbac.yaml.
 # deploy/k8s itself is never applied from here: Argo CD (moks-rag-stack) syncs it from main.
 
 on:
@@ -11,6 +14,7 @@ on:
     branches: [main]
     paths:
       - "deploy/argocd/**"
+      - ".github/actions/contabo-k3s-api/**"
       - ".github/workflows/deploy-argocd-apps.yaml"
   pull_request:
     branches: [main]
@@ -61,7 +65,7 @@ jobs:
         run: kubectl kustomize deploy/k8s > /dev/null
 
   deploy:
-    name: Apply ArgoCD Apps to Hetzner k3s
+    name: Apply ArgoCD Apps to Contabo k3s
     needs: validate
     # Only main is deployed: a manual run on another branch would apply that branch's Applications.
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -76,40 +80,16 @@ jobs:
         with:
           version: v1.35.0
 
-      - name: Configure kubeconfig
-        env:
-          K8S_API_SERVER: ${{ vars.K8S_API_SERVER }}
-          K8S_CA_DATA: ${{ vars.K8S_CA_DATA }}
-          K8S_ARGOCD_TOKEN: ${{ secrets.K8S_ARGOCD_TOKEN }}
-        run: |
-          set -euo pipefail
-          for v in K8S_API_SERVER K8S_CA_DATA K8S_ARGOCD_TOKEN; do
-            [[ -n "${!v}" ]] || { echo "::error::$v is not set (vars K8S_API_SERVER, K8S_CA_DATA; secret K8S_ARGOCD_TOKEN)"; exit 1; }
-          done
-          KCFG="$RUNNER_TEMP/kubeconfig"
-          umask 077
-          cat > "$KCFG" <<EOF
-          apiVersion: v1
-          kind: Config
-          clusters:
-          - name: hetzner-k3s
-            cluster:
-              server: ${K8S_API_SERVER}
-              certificate-authority-data: ${K8S_CA_DATA}
-          users:
-          - name: github-rag-argocd-deployer
-            user:
-              token: ${K8S_ARGOCD_TOKEN}
-          contexts:
-          - name: hetzner-k3s
-            context:
-              cluster: hetzner-k3s
-              user: github-rag-argocd-deployer
-              namespace: argocd
-          current-context: hetzner-k3s
-          EOF
-          echo "KUBECONFIG=$KCFG" >> "$GITHUB_ENV"
-          kubectl --kubeconfig "$KCFG" --request-timeout=20s get --raw /readyz > /dev/null
+      # The API only answers the administrators' addresses: an SSH tunnel (kube-tunnel, which can only forward to the
+      # API) reaches it, and the ServiceAccount's token signs in through it. Sets KUBECONFIG for the steps below.
+      - name: Contabo k3s API through SSH
+        uses: ./.github/actions/contabo-k3s-api
+        with:
+          ssh-key: ${{ secrets.CONTABO_K3S_SSH_KEY }}
+          ssh-host: ${{ secrets.CONTABO_K3S_SSH_HOST }}
+          ca-data: ${{ secrets.CONTABO_K3S_CA_DATA }}
+          token: ${{ secrets.CONTABO_K3S_ARGOCD_TOKEN }}
+          namespace: argocd
 
       - name: Apply ArgoCD AppProject and Applications
         env:
@@ -153,6 +133,8 @@ jobs:
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Clean up kubeconfig
+      - name: Close the tunnel to the Contabo API
         if: always()
-        run: rm -f "$RUNNER_TEMP/kubeconfig"
+        run: |
+          pkill -f 'L 127.0.0.1:16443:' || true
+          rm -rf "$RUNNER_TEMP/kubeconfig" "$RUNNER_TEMP/contabo-k3s-api"

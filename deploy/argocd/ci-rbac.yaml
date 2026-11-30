@@ -1,10 +1,8 @@
 # Least-privilege RBAC for `.github/workflows/deploy-argocd-apps.yaml` when authenticating via a
 # scoped ServiceAccount token instead of a full cluster-admin kubeconfig.
 #
-# One-time setup:
-#   kubectl apply -f deploy/argocd/ci-rbac.yaml
-#   kubectl -n argocd get secret github-rag-argocd-deployer-token \
-#     -o jsonpath='{.data.token}' | base64 -d | gh secret set K8S_ARGOCD_TOKEN -R mrjithendar/moks-rag
+# Set up by mrjithendar/k8s-deployments → Actions → Contabo k3s CI access (contabo-k3s/ci-access.yml there): it
+# applies this file and writes the token into this repository as secret CONTABO_K3S_ARGOCD_TOKEN.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
