@@ -147,21 +147,13 @@ basicAuth:
 
 **Option A — Automated via `.github/workflows/deploy-argocd-apps.yaml`:**
 
-Configure GitHub Actions authentication using either a least-privilege ServiceAccount token (recommended) or a base64 kubeconfig:
-
-```bash
-# Option A1: Scoped ServiceAccount in argocd namespace (recommended)
-kubectl apply -f deploy/argocd/ci-rbac.yaml
-kubectl -n argocd get secret github-rag-argocd-deployer-token \
-  -o jsonpath='{.data.token}' | base64 -d | gh secret set K8S_ARGOCD_TOKEN -R mrjithendar/moks-rag
-gh variable set K8S_API_SERVER -R mrjithendar/moks-rag \
-  --body "$(kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.server}')"
-gh variable set K8S_CA_DATA -R mrjithendar/moks-rag \
-  --body "$(kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')"
-
-# Option A2: Full kubeconfig secret
-base64 -i kubeconfig-hetzner | tr -d '\n' | gh secret set KUBECONFIG_B64 -R mrjithendar/moks-rag
-```
+The workflow deploys to the Contabo k3s cluster. Its API only answers the administrators' addresses, so the job reaches
+it through an SSH tunnel (`.github/actions/contabo-k3s-api`). The tunnel logs in as user `kube-tunnel`, which can only
+forward to the API. The job then signs in as the least-privilege ServiceAccount `argocd/github-rag-argocd-deployer`
+(`deploy/argocd/ci-rbac.yaml`). Nothing is set by hand: mrjithendar/k8s-deployments → Actions → **Contabo k3s CI
+access** (`contabo-k3s/ci-access.yml` there) applies `ci-rbac.yaml` and writes the secrets `CONTABO_K3S_SSH_KEY`,
+`CONTABO_K3S_SSH_HOST`, `CONTABO_K3S_CA_DATA` and `CONTABO_K3S_ARGOCD_TOKEN` here. Run it again after the cluster's
+control plane is rebuilt.
 
 Pushing changes under `deploy/argocd/**` to `main` (or triggering `Deploy ArgoCD Applications` via `workflow_dispatch`) validates and applies `project.yaml`, `qdrant-app.yaml`, and `rag-stack-app.yaml`, refreshes ArgoCD, and checks `Synced`/`Healthy` status.
 

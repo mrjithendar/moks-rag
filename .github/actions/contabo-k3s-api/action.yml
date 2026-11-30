@@ -1,0 +1,103 @@
+name: Contabo k3s API through SSH
+description: >-
+  Opens an SSH tunnel to the Contabo k3s cluster's control-plane node and writes a kubeconfig that signs in through it
+  with one of this repository's ServiceAccount tokens. The Kubernetes API only answers the administrators' addresses,
+  not GitHub's runners. The tunnel logs in as user kube-tunnel, whose key can forward to the API and do nothing else.
+  The secrets come from mrjithendar/k8s-deployments: its workflow "Contabo k3s CI access" (contabo-k3s/ci-access.yml)
+  writes them into this repository. The tunnel lasts until the job ends. Call this once per token, with its own
+  kubeconfig path; the tunnel is shared. The same file is in jithendar.com, practice-programming, moks-rag and
+  monitoring.
+
+inputs:
+  ssh-key:
+    description: Secret CONTABO_K3S_SSH_KEY, the kube-tunnel key.
+    required: true
+  ssh-host:
+    description: Secret CONTABO_K3S_SSH_HOST, the control-plane node's address.
+    required: true
+  ca-data:
+    description: Secret CONTABO_K3S_CA_DATA, the cluster's CA certificate (base64).
+    required: true
+  token:
+    description: This repository's ServiceAccount token (a CONTABO_K3S_*_TOKEN secret).
+    required: true
+  namespace:
+    description: The kubeconfig's namespace.
+    default: default
+  kubeconfig:
+    description: Where to write the kubeconfig. Default $RUNNER_TEMP/kubeconfig.
+    default: ""
+  export:
+    description: '"true" sets KUBECONFIG for the job''s later steps.'
+    default: "true"
+
+outputs:
+  kubeconfig:
+    description: The kubeconfig's path.
+    value: ${{ steps.access.outputs.kubeconfig }}
+
+runs:
+  using: composite
+  steps:
+    - name: Tunnel and kubeconfig
+      id: access
+      shell: bash
+      env:
+        SSH_KEY: ${{ inputs.ssh-key }}
+        SSH_HOST: ${{ inputs.ssh-host }}
+        CA_DATA: ${{ inputs.ca-data }}
+        TOKEN: ${{ inputs.token }}
+        NAMESPACE: ${{ inputs.namespace }}
+        KUBECONFIG_PATH: ${{ inputs.kubeconfig }}
+        EXPORT: ${{ inputs.export }}
+        PORT: "16443"
+      run: |
+        set -euo pipefail
+        missing=()
+        for v in SSH_KEY SSH_HOST CA_DATA TOKEN; do [[ -n "${!v}" ]] || missing+=("$v"); done
+        if (( ${#missing[@]} )); then
+          echo "::error::Not set: ${missing[*]} (the CONTABO_K3S_* secrets). Run mrjithendar/k8s-deployments → Actions → Contabo k3s CI access, which writes them here."
+          exit 1
+        fi
+        hint="run mrjithendar/k8s-deployments → Actions → Contabo k3s CI access (needed again after the control plane is rebuilt)"
+
+        dir="$RUNNER_TEMP/contabo-k3s-api"
+        install -d -m 700 "$dir"
+        # The API's certificate names 127.0.0.1. One tunnel per job, whatever the number of tokens.
+        if ! pgrep -f "L 127.0.0.1:$PORT:" >/dev/null; then
+          (umask 077; printf '%s\n' "$SSH_KEY" | tr -d '\r' > "$dir/key")
+          # Host key as first seen: the API's certificate (CA_DATA) is what proves the far end.
+          ssh -i "$dir/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 \
+            -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$dir/known_hosts" -o ExitOnForwardFailure=yes \
+            -f -N -L "127.0.0.1:$PORT:127.0.0.1:6443" "kube-tunnel@$SSH_HOST" \
+            || { rm -f "$dir/key"; echo "::error::No SSH tunnel to the Contabo cluster. On \"Permission denied\", the key is out of date: $hint"; exit 1; }
+          rm -f "$dir/key"
+        fi
+
+        kubeconfig="${KUBECONFIG_PATH:-$RUNNER_TEMP/kubeconfig}"
+        umask 077
+        cat > "$kubeconfig" <<EOF
+        apiVersion: v1
+        kind: Config
+        clusters:
+        - name: contabo-k3s
+          cluster:
+            server: https://127.0.0.1:$PORT
+            certificate-authority-data: $CA_DATA
+        users:
+        - name: ci
+          user:
+            token: $TOKEN
+        contexts:
+        - name: contabo-k3s
+          context:
+            cluster: contabo-k3s
+            user: ci
+            namespace: $NAMESPACE
+        current-context: contabo-k3s
+        EOF
+        who="$(KUBECONFIG="$kubeconfig" kubectl --request-timeout=20s auth whoami -o jsonpath='{.status.userInfo.username}')" \
+          || { echo "::error::The Contabo cluster did not accept the token or its CA (a rebuilt cluster, or rotated tokens): $hint"; exit 1; }
+        echo "Contabo k3s API through SSH: signed in as $who"
+        echo "kubeconfig=$kubeconfig" >> "$GITHUB_OUTPUT"
+        if [[ "$EXPORT" == true ]]; then echo "KUBECONFIG=$kubeconfig" >> "$GITHUB_ENV"; fi
