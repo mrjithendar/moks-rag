@@ -755,6 +755,12 @@ sum(increase(rag_api_stage_duration_seconds_bucket{stage="rerank", le="0.4"}[1d]
 histogram_quantile(0.95, sum by (le) (rate(rag_api_stage_duration_seconds_bucket{stage="rerank"}[1d])))
 ```
 
+Every request writes one JSON `http_request` log line (request id, service, auth, path, status, duration) besides
+uvicorn's access line. Kubernetes probes that succeed (`GET /health`, `GET /ready`) write nothing: no `http_request`,
+no access line, no httpx line for the Qdrant call `/ready` makes. They are still counted in
+`rag_api_http_requests_total`. A failing probe is logged: `readiness_failed` with the cause, then the access line and
+`http_request` with its status.
+
 ## Retrieval evaluation
 
 `python -m rag_api.eval` asks a running rag-api a question set (`POST /query` with `include_answer: false`, so no LLM
