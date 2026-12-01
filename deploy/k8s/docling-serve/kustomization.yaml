@@ -1,0 +1,10 @@
+# Argo CD Application moks-rag-docling-serve (deploy/argocd/docling-serve-app.yaml): docling-serve and its route
+# https://jithendar.com/docling.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: rag
+
+resources:
+  - docling-serve.yaml
+  - routing.yaml

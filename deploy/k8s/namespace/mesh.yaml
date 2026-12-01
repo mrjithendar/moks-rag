@@ -1,0 +1,87 @@
+# Mesh policies for the whole `rag` namespace on both clusters (mk4 and Contabo k3s), and how its routes are wired.
+#
+# Cluster Edge Gateway integration (k8s-deployments/deploy/minikube/istio/edge/values.yaml):
+#   Under `root.delegates`, add:
+#     - {name: rag, prefix: /rag, to: rag/rag-api}
+#     - {name: chat, prefix: /chat, to: rag/open-webui}
+#     - {name: qdrant, prefix: /qdrant, to: rag/qdrant}
+#     - {name: docling, prefix: /docling, to: rag/docling-serve}
+#     - {name: llm, prefix: /llm, to: rag/litellm}
+#   and under `basicAuth` (the gateway's login, required before /docling is delegated):
+#     - {name: docling, prefix: /docling, from: rag/docling-ui-auth}
+#
+# Open WebUI under `/chat`: its prebuilt SvelteKit bundle assumes `/`; open-webui.yaml's patch_subpath.py
+# rewrites it at start-up (and refuses to start if a new build no longer matches).
+#
+# Qdrant under `/qdrant`: its Web UI and the REST API that UI calls, behind Qdrant's own API key. The UI build is
+# patched for the prefix at start-up (deploy/argocd/qdrant-values.yaml, args). gRPC (6334) stays internal.
+#
+# docling-serve under `/docling`: its Web UI and the API that UI calls, behind the gateway's login (docling-serve has
+# no API key of its own here). The UI needs no patch: it takes its API address from its own URL.
+#
+# LiteLLM under `/llm`: its Admin UI, Swagger and OpenAI-compatible API, behind LiteLLM's own keys and sign-in. It runs
+# with SERVER_ROOT_PATH=/llm, so the prefix is kept (no rewrite).
+#
+# Strictly internal: `bge-m3` has NO VirtualService and is exposed via ClusterIP only.
+#
+# Each component's VirtualService and AuthorizationPolicy are in its own folder (<component>/routing.yaml);
+# Qdrant's are in qdrant/routing.yaml.
+---
+# Enforce STRICT mTLS across all meshed pods in the `rag` namespace.
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: rag
+  labels:
+    app.kubernetes.io/part-of: rag
+spec:
+  mtls:
+    mode: STRICT
+---
+# Default-deny all inbound mesh requests in `rag` unless explicitly permitted below.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: allow-nothing
+  namespace: rag
+  labels:
+    app.kubernetes.io/part-of: rag
+spec: {}
+---
+# Allow internal `rag` namespace pods (rag-api, open-webui) to call internal RAG services
+# (qdrant, docling-serve, litellm, rag-api). `bge-m3` has its own dedicated AuthorizationPolicy.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: rag-internal-services
+  namespace: rag
+  labels:
+    app.kubernetes.io/part-of: rag
+spec:
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            namespaces: ["rag"]
+      to:
+        - operation:
+            ports: ["6333", "6334", "5001", "4000", "8000"]
+---
+# Allow Prometheus (monitoring namespace) to scrape Istio sidecar metrics.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: monitoring-scrape
+  namespace: rag
+  labels:
+    app.kubernetes.io/part-of: rag
+spec:
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            namespaces: ["monitoring"]
+      to:
+        - operation:
+            ports: ["15020", "15090"]

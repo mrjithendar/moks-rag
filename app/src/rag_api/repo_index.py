@@ -1,6 +1,6 @@
 """Index GitHub repositories' documents into rag-api's `github_repos` collection.
 
-    python -m rag_api.repo_index        (CronJob repo-index, deploy/k8s/repo-index.yaml)
+    python -m rag_api.repo_index        (CronJob repo-index, deploy/k8s/repo-index/repo-index.yaml)
 
 What it indexes (the JSON config in REPO_INDEX_CONFIG, ConfigMap repo-index; README "Indexing the
 GitHub repositories"):

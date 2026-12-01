@@ -3,7 +3,7 @@
 #
 #   scripts/issue-service-token.sh <service>
 #
-# <service> is a key of deploy/k8s/rag-api.yaml's ConfigMap rag-api-access. The script:
+# <service> is a key of deploy/k8s/rag-api/rag-api.yaml's ConfigMap rag-api-access. The script:
 #   1. generates a random token,
 #   2. adds it to RAG_SERVICE_TOKENS (JSON) in Secret rag/rag-secrets (open-webui: also OPEN_WEBUI_RAG_TOKEN),
 #   3. writes it into the caller's own Secret, keeping that Secret's other keys,

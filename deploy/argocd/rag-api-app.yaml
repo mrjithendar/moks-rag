@@ -1,7 +1,8 @@
+# rag-api and its route https://jithendar.com/rag. CI bumps its image tag in deploy/k8s/rag-api-image.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
-  name: moks-rag-stack
+  name: moks-rag-api
   namespace: argocd
   finalizers:
     - resources-finalizer.argocd.argoproj.io
@@ -10,8 +11,7 @@ spec:
   source:
     repoURL: https://github.com/mrjithendar/moks-rag.git
     targetRevision: main
-    # deploy/k8s with Contabo's StorageClass (deploy/k8s-contabo/kustomization.yaml says why).
-    path: deploy/k8s-contabo
+    path: deploy/k8s/rag-api
   destination:
     server: https://kubernetes.default.svc
     namespace: rag

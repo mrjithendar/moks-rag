@@ -1,0 +1,11 @@
+# Argo CD Application moks-rag-namespace (deploy/argocd/namespace-app.yaml): the rag namespace and the mesh policies
+# that cover all of it (STRICT mTLS, deny by default, the namespace's own calls, Prometheus's scrapes). Each component's
+# route and its own AuthorizationPolicy live in its folder (routing.yaml).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: rag
+
+resources:
+  - namespace.yaml
+  - mesh.yaml

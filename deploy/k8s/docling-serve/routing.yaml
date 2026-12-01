@@ -1,0 +1,87 @@
+# Delegate VirtualService for https://jithendar.com/docling -> docling-serve:5001: the Web UI at /docling/ui/, the API
+# it calls (including the status WebSocket /docling/v1/status/ws/<task>) and the API docs (/docling/docs, /swagger).
+# The gateway asks for the login before any of this (edge chart basicAuth "docling"); without the login every path is
+# 401. Owned via delegation from `istio-ingress/jithendar-com`.
+#
+# Cloudflare caches by URL alone and ignores the Authorization header, so a converted document (/v1/result/<task>)
+# kept there would be served to anyone asking for that URL without the login. `no-store` goes on everything except
+# the UI's scripts and styles, whose file names carry a hash of their content (docling-serve marks those immutable).
+# `no-transform` everywhere keeps Cloudflare from rewriting the page or its scripts. No timeout: uploads and the
+# status WebSocket can take as long as a conversion does.
+#
+# /docling and /docling/ui are redirected here: docling-serve would send /ui to an http:// address (it cannot tell the
+# request came in over HTTPS).
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: docling-serve
+  namespace: rag
+  labels:
+    app: docling-serve
+    app.kubernetes.io/part-of: rag
+spec:
+  http:
+    - name: docling-ui-redirect
+      match:
+        - uri:
+            exact: /docling
+        - uri:
+            exact: /docling/
+        - uri:
+            exact: /docling/ui
+      redirect:
+        uri: /docling/ui/
+        redirectCode: 308
+    - name: docling-ui-assets
+      match:
+        - uri:
+            prefix: /docling/ui/assets/
+      rewrite:
+        uri: /ui/assets/
+      headers:
+        response:
+          add:
+            cache-control: no-transform
+      route:
+        - destination:
+            host: docling-serve.rag.svc.cluster.local
+            port:
+              number: 5001
+    - name: docling-prefix
+      match:
+        - uri:
+            prefix: /docling/
+      rewrite:
+        uri: /
+      headers:
+        response:
+          set:
+            cache-control: no-store, no-transform
+      route:
+        - destination:
+            host: docling-serve.rag.svc.cluster.local
+            port:
+              number: 5001
+---
+# Allow the Istio ingress gateway to reach docling-serve for https://jithendar.com/docling (VirtualService
+# docling-serve). The gateway has already checked the login.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: docling-serve-ingress
+  namespace: rag
+  labels:
+    app: docling-serve
+    app.kubernetes.io/part-of: rag
+spec:
+  selector:
+    matchLabels:
+      app: docling-serve
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            namespaces: ["istio-ingress"]
+      to:
+        - operation:
+            ports: ["5001"]

@@ -140,6 +140,9 @@ kind: PersistentVolumeClaim
 metadata:
   name: open-webui-data
   namespace: rag
+  annotations:
+    # Users, chats and uploads: deleting the Application (moks-rag-open-webui) keeps the claim and its data.
+    argocd.argoproj.io/sync-options: Delete=false
   labels:
     app: open-webui
     app.kubernetes.io/part-of: rag

@@ -42,7 +42,7 @@ env:
   - name: QDRANT__SERVICE__STATIC_CONTENT_DIR
     value: /qdrant/dashboard-ui
 
-# The Web UI at https://jithendar.com/qdrant/dashboard (deploy/k8s/istio-routing.yaml, VirtualService qdrant). Qdrant
+# The Web UI at https://jithendar.com/qdrant/dashboard (deploy/k8s/qdrant/routing.yaml, VirtualService qdrant). Qdrant
 # serves it at /dashboard and the gateway strips /qdrant, but this build loads its files from absolute /dashboard/...
 # paths, and its API client drops the path of the URL it is given, so it would call jithendar.com/collections. Before
 # Qdrant starts, the UI is copied into an emptyDir (the root filesystem is read-only) with three changes:

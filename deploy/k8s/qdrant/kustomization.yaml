@@ -1,0 +1,9 @@
+# Qdrant's route https://jithendar.com/qdrant and the policy that lets the gateway reach it: the third source of Argo CD
+# Application moks-rag-qdrant (deploy/argocd/qdrant-app.yaml), whose Helm chart runs Qdrant itself.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: rag
+
+resources:
+  - routing.yaml

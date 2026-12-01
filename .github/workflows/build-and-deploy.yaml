@@ -9,7 +9,8 @@ name: Build and Deploy rag-api
 #                  (ubuntu-24.04-arm, ubuntu-24.04) and push ghcr.io/<owner>/moks-rag-api:<sha>-arm64 and <sha>-amd64.
 # publish        → after both: join them into ghcr.io/<owner>/moks-rag-api:<sha> and :latest (one tag, both
 #                  architectures) and check that each holds linux/amd64 and linux/arm64.
-# update-manifests → then commit the new tag to deploy/k8s/kustomization.yaml; Argo CD (moks-rag-stack) rolls it out.
+# update-manifests → then commit the new tag to deploy/k8s/rag-api-image/kustomization.yaml; Argo CD rolls it out
+#                  (on Contabo moks-rag-api and moks-rag-repo-index, on mk4 moks-rag-stack).
 #
 # Both architectures while the stack runs on both clusters: mk4 (Hetzner) nodes are arm64, the Contabo k3s nodes amd64.
 # The reranker's ONNX file (RERANKER_FILE in app/Dockerfile) is the same on both: "arm64" in its name is the export's
@@ -236,7 +237,7 @@ jobs:
         with:
           ref: main
 
-      - name: Commit the new tag to deploy/k8s/kustomization.yaml
+      - name: Commit the new tag to deploy/k8s/rag-api-image/kustomization.yaml
         env:
           IMAGE_NAME: ${{ needs.publish.outputs.image_name }}
           IMAGE_TAG: ${{ needs.publish.outputs.image_tag }}
@@ -249,7 +250,7 @@ jobs:
           import os, re
           from pathlib import Path
 
-          path = Path("deploy/k8s/kustomization.yaml")
+          path = Path("deploy/k8s/rag-api-image/kustomization.yaml")
           content = path.read_text(encoding="utf-8")
           content = re.sub(r"(newName:\s*).+", rf"\g<1>{os.environ['IMAGE_NAME']}", content, count=1)
           content = re.sub(r"(newTag:\s*).+", rf"\g<1>{os.environ['IMAGE_TAG']}", content, count=1)
@@ -257,18 +258,18 @@ jobs:
           EOF
           }
           bump
-          if git diff --quiet deploy/k8s/kustomization.yaml; then
-            echo "deploy/k8s/kustomization.yaml already names ${IMAGE_TAG:0:7}."
+          if git diff --quiet deploy/k8s/rag-api-image/kustomization.yaml; then
+            echo "deploy/k8s/rag-api-image/kustomization.yaml already names ${IMAGE_TAG:0:7}."
             exit 0
           fi
-          git diff deploy/k8s/kustomization.yaml
-          git commit -qm "chore(deploy): bump rag-api image to ${IMAGE_TAG:0:7} [skip ci]" deploy/k8s/kustomization.yaml
+          git diff deploy/k8s/rag-api-image/kustomization.yaml
+          git commit -qm "chore(deploy): bump rag-api image to ${IMAGE_TAG:0:7} [skip ci]" deploy/k8s/rag-api-image/kustomization.yaml
           # main may have moved since the checkout (a merge during the build): rebase onto it and retry.
           for attempt in 1 2 3; do
             git push origin HEAD:main && exit 0
             echo "Push rejected (attempt $attempt of 3); rebasing onto origin/main."
             git fetch -q origin main
-            git rebase -q origin/main || { git rebase --abort; git reset -q --hard origin/main; bump; git commit -qm "chore(deploy): bump rag-api image to ${IMAGE_TAG:0:7} [skip ci]" deploy/k8s/kustomization.yaml; }
+            git rebase -q origin/main || { git rebase --abort; git reset -q --hard origin/main; bump; git commit -qm "chore(deploy): bump rag-api image to ${IMAGE_TAG:0:7} [skip ci]" deploy/k8s/rag-api-image/kustomization.yaml; }
           done
           echo "::error::Could not push the manifest bump to main after 3 attempts"
           exit 1
