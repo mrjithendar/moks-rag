@@ -324,6 +324,21 @@ def create_app(
             metrics.ZERO_HITS.labels(service=principal.metrics_service, collection=collection).inc()
         return reranked.chunks, reranked, timings
 
+    def dense_floor(
+        request: Request, collection: str, requested: float | None, rule: float | None
+    ) -> tuple[float | None, str]:
+        """The cosine floor of one search and what decided it: the request's own value, else the
+        min_dense_score model when the registry says model, else the rule (`rule`)."""
+        kind = "min_dense_score"
+        if requested is not None:
+            metrics.ML_DECISIONS.labels(kind=kind, collection=collection, mode="request").inc()
+            return requested, "request"
+        decision = request.app.state.models.decide(kind, collection)
+        metrics.ML_DECISIONS.labels(kind=kind, collection=collection, mode=decision.mode).inc()
+        if decision.mode == "model":
+            return float(decision.model), decision.label
+        return rule, decision.label
+
     def record_search(
         request: Request,
         principal: Principal,
@@ -338,6 +353,7 @@ def create_app(
         reranked: Reranked,
         rerank_mode: str,
         timings: dict[str, float],
+        floor_source: str = "request",
     ) -> None:
         """Queue one search for rag_query_log (QUERY_LOG_ENABLED; never the excluded services). The
         scores are the ones this search saw: training uses them as they were, never recomputed."""
@@ -359,6 +375,7 @@ def create_app(
                     "reranker": reranked.outcome,
                     "rerank": rerank_mode,
                     "rerank_candidates": reranked.candidates,
+                    "min_dense_score": floor_source,
                 },
                 "results": [
                     {
@@ -729,6 +746,9 @@ def create_app(
         if payload.rerank_candidates is not None:
             principal.require_evaluate("set rerank_candidates")
         force = {"on": True, "off": False}.get(payload.rerank)
+        floor, floor_source = dense_floor(
+            request, payload.collection, payload.min_dense_score, rule=None
+        )
         sources, reranked, timings = await retrieve(
             request,
             principal,
@@ -736,7 +756,7 @@ def create_app(
             query=payload.query,
             top_k=payload.top_k,
             filters=payload.filters,
-            min_dense_score=payload.min_dense_score,
+            min_dense_score=floor,
             endpoint="query",
             rerank=force,
             rerank_candidates=payload.rerank_candidates,
@@ -775,6 +795,8 @@ def create_app(
             rerank=payload.rerank,
             rerank_candidates=reranked.candidates,
             timings_ms=timings,
+            min_dense_score=floor,
+            min_dense_score_from=floor_source,
         )
         record_search(
             request,
@@ -783,12 +805,13 @@ def create_app(
             collection=payload.collection,
             query=payload.query,
             top_k=payload.top_k,
-            min_dense_score=payload.min_dense_score,
+            min_dense_score=floor,
             filters=payload.filters,
             sources=sources,
             reranked=reranked,
             rerank_mode=payload.rerank,
             timings=timings,
+            floor_source=floor_source,
         )
         return QueryResponse(
             query=payload.query,
@@ -801,6 +824,8 @@ def create_app(
             rerank_candidates=reranked.candidates,
             timings_ms=timings,
             request_id=principal.request_id,
+            min_dense_score=floor,
+            ml={"min_dense_score": floor_source},
         )
 
     # --- Relevance feedback (db.py, README "ML data") ---
@@ -947,10 +972,8 @@ def create_app(
             if cfg.condense_followups and any(m.role == "assistant" for m in history):
                 search_query = await condense(request, principal, history, latest)
 
-            min_dense = (
-                payload.min_dense_score
-                if payload.min_dense_score is not None
-                else cfg.default_min_dense_score
+            min_dense, floor_source = dense_floor(
+                request, collection, payload.min_dense_score, rule=cfg.default_min_dense_score
             )
             chat_top_k = payload.top_k or cfg.default_top_k
             sources, reranked, timings = await retrieve(
@@ -976,6 +999,7 @@ def create_app(
                 reranked=reranked,
                 rerank_mode="default",
                 timings=timings,
+                floor_source=floor_source,
             )
             system_text = system_prompt(f"{virtual_cfg['system_prompt']}\nCollection: {collection}")
             forwarded = [{"role": "system", "content": system_text}]

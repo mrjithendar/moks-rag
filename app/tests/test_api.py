@@ -454,7 +454,12 @@ def test_query_log_rows(fakes: dict[str, Any]) -> None:
         assert row["request_id"] == "req-7" and row["service"] == "moks-cms"
         assert row["endpoint"] == "query" and row["query"] == "helm templates" and row["top_k"] == 3
         assert row["filters"] == {"lang": "en"}
-        assert row["decisions"] == {"reranker": "off", "rerank": "default", "rerank_candidates": 0}
+        assert row["decisions"] == {
+            "reranker": "off",
+            "rerank": "default",
+            "rerank_candidates": 0,
+            "min_dense_score": "rule",  # no database: every model decision is the rule
+        }
         assert set(row["timings"]) == {"embed_query", "search"}
         assert row["results"] == []  # the filter matched nothing: still logged
         client.post("/query", headers=svc("moks-cms"), json={**body, "include_answer": False})

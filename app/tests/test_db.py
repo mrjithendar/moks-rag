@@ -484,3 +484,46 @@ async def test_ml_job_runs_trainers_against_the_database(
         ("cms_content", True),
         ("seo_intel", False),
     ]
+
+
+async def test_min_dense_score_trainer_on_the_bundled_set(pg_url: str) -> None:
+    """The real cms_content set (95 questions) through a fake rag-api: answers score 0.800-0.895,
+    the no-answer questions' best chunk 0.60. Every collection gets a row; cms_content trains."""
+    import httpx
+
+    from rag_api.eval import load_questions, resolve_questions
+    from rag_api.ml import job
+    from rag_api.ml.models import min_dense_score as mds
+
+    questions, _ = load_questions(resolve_questions("cms_content"), None)
+    expected = {q.question: q.expected for q in questions}
+    order = {q.question: i for i, q in enumerate(questions)}  # deterministic, evenly spaced scores
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        query = json.loads(request.content)["query"]
+        docs = expected.get(query) or []
+        sources = [{"doc_id": "blog:distractor", "dense_score": 0.60}]
+        if docs:
+            score = 0.80 + order[query] / 1000
+            sources.insert(0, {"doc_id": docs[0], "dense_score": score})
+        return httpx.Response(200, json={"sources": sources})
+
+    rag = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://rag")
+    async with await psycopg.AsyncConnection.connect(pg_url, autocommit=True) as conn:
+        await db.migrate(conn)
+        results = await mds.train(job.JobContext(conn, make_settings(), rag))
+    by = {r["collection"]: r for r in results}
+    assert by["cms_content"]["status"] == "activated"
+    assert {by[c]["status"] for c in ("sre_knowledge", "seo_intel", "github_repos")} == {
+        "collecting_data"
+    }
+    (metrics_row,) = rows(
+        pg_url,
+        "select metrics, rule_metrics, eval_set, n_samples from rag_ml_models "
+        "where collection = 'cms_content'",
+    )
+    floor = metrics_row[0]["floor"]
+    assert 0.6 < floor <= 0.80 and metrics_row[2] == "cms_content" and metrics_row[3] == 95
+    held_out = metrics_row[0]["held_out"]
+    assert held_out["no_answer"] == 11 and held_out["no_answer_rejected"] == 11
+    assert metrics_row[1]["held_out"]["no_answer_rejected"] == 0  # no floor rejects nothing

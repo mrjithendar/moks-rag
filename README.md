@@ -658,7 +658,7 @@ Each repository logs a `repo_index_repo` line (files, indexed, unchanged, reject
 | `POST /ingest` | write on `collection` | JSON or multipart (`file` via docling-serve). **`doc_id` is required**: sending the same `doc_id` again replaces the document. The answer has `unchanged: true` when the stored version was identical (nothing embedded or written). A chunk too long for bge-m3's context is refused with 422 instead of being embedded from its start only. A file docling-serve does not convert completely (a page it cannot parse, a document timeout) is refused with 422 too: nothing is indexed and a stored version stays. |
 | `DELETE /documents/{doc_id}?collection=…` | write | **`collection` is required** (`all` = every collection the caller may write). `doc_id` may contain `/`. Also `DELETE /documents?doc_id=…&collection=…`. |
 | `POST /documents/list` | read | `{collection, filters}` → `{doc_ids}`: every stored doc_id, or those whose metadata matches every filter exactly (a syncing caller finds what it no longer has). |
-| `POST /query` | read | Each source has `score` (rank fusion: orders one answer only), **`dense_score`** (cosine similarity, comparable across queries) and `rerank_score` when the reranker ran. `min_dense_score` drops chunks below a cosine floor. `filters` match payload fields exactly (not `text` or `document*`; the first filter on a field indexes it). `model` must be `DEFAULT_LLM_MODEL` or `FAST_LLM_MODEL`. `rerank`: `default` (the deployment's `RERANKER_ENABLED`), `off` (any reader), `on` (needs `"eval"`); `rerank_candidates` (needs `"eval"`) overrides `RERANKER_CANDIDATES` for the search. The answer says `reranker` (applied, off, unavailable, busy, timeout, error), `rerank_candidates` (how many it read), `timings_ms` (`embed_query`, `search`, and `rerank` when the model ran) and `request_id` (the caller's `X-Request-ID` or rag-api's own; `POST /feedback` refers to it). |
+| `POST /query` | read | Each source has `score` (rank fusion: orders one answer only), **`dense_score`** (cosine similarity, comparable across queries) and `rerank_score` when the reranker ran. `min_dense_score` drops chunks below a cosine floor. `filters` match payload fields exactly (not `text` or `document*`; the first filter on a field indexes it). `model` must be `DEFAULT_LLM_MODEL` or `FAST_LLM_MODEL`. `rerank`: `default` (the deployment's `RERANKER_ENABLED`), `off` (any reader), `on` (needs `"eval"`); `rerank_candidates` (needs `"eval"`) overrides `RERANKER_CANDIDATES` for the search. The answer says `reranker` (applied, off, unavailable, busy, timeout, error), `rerank_candidates` (how many it read), `timings_ms` (`embed_query`, `search`, and `rerank` when the model ran), `request_id` (the caller's `X-Request-ID` or rag-api's own; `POST /feedback` refers to it), `min_dense_score` (the floor applied) and `ml` (what decided each model-backed step, [ML models](#ml-models)). Without a `min_dense_score` of its own, a search uses the `min_dense_score` model when it is active. |
 | `GET /v1/models`, `POST /v1/chat/completions` | read on the model's collection | OpenAI-compatible, for Open WebUI. Follow-ups are rewritten into a standalone search query with `FAST_LLM_MODEL` (`CONDENSE_FOLLOWUPS`). Open WebUI's background tasks (title, tags, follow-ups: messages starting `### Task:`) skip retrieval and use `FAST_LLM_MODEL`. |
 | `GET /admin/collections`, `POST /admin/collections/{name}/rebuild`, `…/promote`, `DELETE /admin/physical/{name}` | admin | [Index versions](#index-versions). |
 | `POST /feedback` | read on `collection` | `{request_id, collection, doc_id, label: relevant\|partly_relevant\|not_relevant, chunk_id?, source?, note?}`: one judgement per search, document and `source` (sending it again replaces it). 503 without a database ([ML data](#ml-data)). |
@@ -717,7 +717,7 @@ All of these are empty in `deploy/k8s/rag-api/rag-api.yaml`, which means **no li
 | `MAX_UPLOAD_BYTES` | largest `/ingest` body (413 above it) |
 | `DOCLING_TIMEOUT_SECONDS` | one file conversion in docling-serve (rag-api polls its async API, so no single HTTP request waits for the whole conversion) |
 | `MAX_HISTORY_MESSAGES` | earlier chat messages forwarded to the model |
-| `DEFAULT_MIN_DENSE_SCORE` | cosine floor for chat retrieval (requests can send `min_dense_score`) |
+| `DEFAULT_MIN_DENSE_SCORE` | cosine floor for chat retrieval (requests can send `min_dense_score`); an active `min_dense_score` model replaces it ([ML models](#ml-models)) |
 | `QUERY_LOG_RETENTION_DAYS` | days query log and feedback rows are kept ([ML data](#ml-data)) |
 | `EVAL_RECALL_FLOORS` | Recall@3 alert floor per collection, JSON `{"cms_content": <floor>}`: `RagEvalRecallBelowFloor` fires under it |
 | `RERANKER_ENABLED`, `RERANKER_CANDIDATES`, `RERANKER_TIMEOUT_MS`, `RERANKER_MAX_CONCURRENT`, `RERANKER_THREADS` | the optional cross-encoder (`cross-encoder/ms-marco-MiniLM-L6-v2` int8, baked into the image, same model and pins as moks-seo-agent). Off; switch it on only when CronJob rag-eval's verdict passes ([Retrieval evaluation](#retrieval-evaluation)), measured with the values you will deploy. rag-api's CPU limit is 2 for it. With `RERANKER_THREADS` empty, ONNX Runtime picks its thread count from the node's CPUs, which can be more than the container's limit (`GET /admin/reranker` shows both). |
@@ -736,6 +736,7 @@ rag-api serves Prometheus metrics on `:9464` (`METRICS_PORT`), never routed by t
 | `rag_api_upstream_errors_total{dependency,kind}` | failed calls to bge-m3, qdrant, docling-serve, litellm |
 | `rag_api_collection_info{collection,physical,mode}` | which physical collection each alias serves |
 | `rag_api_reranks_total{outcome}` | reranker outcomes per search (applied, off, unavailable, busy, timeout, error) |
+| `rag_api_ml_decisions_total{kind,collection,mode}` | searches that consulted a model kind, by what they used: `model`, `rule`, or `request` (their own value) |
 | `rag_api_db_writes_total{table,outcome}` | rows written to database `rag` ([ML data](#ml-data)); `error` never fails a search |
 | `rag_api_db_up`, `rag_eval_recall_at_3{collection}`, `rag_eval_last_run_timestamp_seconds{collection}`, `rag_eval_recall_at_3_floor{collection}` | read from the database at each scrape (only with `DATABASE_URL`): it answered; the latest live eval run's Recall@3 and when it finished; your alert floor |
 
@@ -901,10 +902,42 @@ moks-rag's models follow the rules of moks-cms's (seo-agent `app/seo_ml/`, its d
 - Models are **numpy arrays** (npz loaded with `allow_pickle=False`), never pickle.
 - **A search never fails because of a model**: it falls back to the rule and says why.
 
-**Model kinds:** none yet. The next phases add them one by one: the per-collection `min_dense_score`, dense/sparse
-fusion weights, a query router, a LightGBM ranker on feedback. Each kind is a module in
-`app/src/rag_api/ml/models/` that registers its name, collections, rule and loader (`ml/kinds.py`) and its trainer
-(`ml/job.py`).
+**Model kinds.** Each is a module in `app/src/rag_api/ml/models/` that registers its name, collections, rule and
+loader (`ml/kinds.py`) and its trainer (`ml/job.py`). The next phases add dense/sparse fusion weights, a query router
+and a LightGBM ranker on feedback.
+
+| Kind | Decides | Rule | Trained on |
+| --- | --- | --- | --- |
+| `min_dense_score` | a cosine floor per collection: chunks less similar than it are dropped, so a question the collection cannot answer gets nothing convincing | no floor (`POST /query`), `DEFAULT_MIN_DENSE_SCORE` (chat) | the collection's eval set ([below](#min_dense_score)) |
+
+A request's own value always wins over the model and the rule (`min_dense_score` in the request; `-1` = no floor).
+Every `POST /query` answer says what decided each step in `ml` (`{"min_dense_score": "model v2"}`, `"rule"`,
+`"rule (stale model)"`, `"request"`) and the floor it applied in `min_dense_score`; the query log stores the same.
+
+#### min_dense_score
+
+The trainer asks every question of the collection's eval set (`app/src/rag_api/eval_sets/<collection>.yaml`)
+through rag-api as service `rag-ml`, with no floor (`min_dense_score: -1`, never an active model's) and the reranker
+off. An answerable question gives the best dense score of its expected documents' chunks; a no-answer question the top
+dense score of everything returned. A floor keeps an answer when its score is at least the floor, and rejects a
+no-answer question when its top score is under it (nothing comes back).
+
+- **Calibration**, no number chosen by the code: the lowest answer score minus the gap between the two lowest, rounded
+  down to 0.01. A floor at the lowest score seen would lose the next answer that scores a little lower; the spacing of
+  the two smallest values estimates how far below the smallest the next one may fall.
+- **Held out**: leave-one-out, each question judged with the floor calibrated on the others. It **beats the rule** when
+  it loses no answer the rule finds (the rule, no floor, loses none) and rejects more no-answer questions than the rule.
+  Strict on purpose: one lost answer keeps the rule.
+- **Needs** an eval set of at least 40 questions with at least 6 no-answer ones (moks-cms's rule for its set) and two
+  answers found. Collections without an eval set get a `collecting_data` row that says so; today only `cms_content`
+  has one (95 questions, 11 no-answer).
+- **Metrics** (`GET /ml/models`): the floor, held-out and whole-set counts (answers found and lost, no-answer
+  questions rejected, which ones), and `tradeoff`: for each floor between the observed scores, what it would lose and
+  reject on the whole set, to choose `DEFAULT_MIN_DENSE_SCORE` by hand if you prefer.
+
+Once active and fresh, every search on that collection without its own floor drops chunks under it, in `POST /query`
+and chat alike (in chat the model replaces `DEFAULT_MIN_DENSE_SCORE`). The weekly eval's `live` pass runs with it, so
+`rag_eval_recall_at_3` shows its effect. To stop it: `PUT /ml/models/min_dense_score` `{"override": "rule"}`.
 
 ### Model or rule (`ml/registry.py`)
 
@@ -943,8 +976,7 @@ place:
 A trainer that fails does not stop the others; the job then exits 1. Needs `DATABASE_URL` (exits 2 without) and, for
 trainers that ask rag-api, the token of service `rag-ml` (`scripts/issue-service-token.sh rag-ml`). Run it now:
 Argo CD → `moks-rag-ml` → CronJob `rag-ml` → ⋮ → Create Job, or
-`kubectl -n rag create job --from=cronjob/rag-ml rag-ml-$(date +%s)`. Until the first kind ships it says
-"nothing to train".
+`kubectl -n rag create job --from=cronjob/rag-ml rag-ml-$(date +%s)`.
 
 ### Reading and overriding
 
