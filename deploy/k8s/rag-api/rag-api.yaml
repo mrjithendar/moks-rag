@@ -23,8 +23,9 @@ automountServiceAccountToken: false
 #                   collection; "eval" lets it force the reranker on or off per search, read GET /admin/reranker and
 #                   draft eval questions (POST /eval/draft; README "Retrieval evaluation", "Eval sets")
 #   rag-ml          the training job (CronJob rag-ml, deploy/k8s/rag-ml): reads every collection to embed or run eval
-#                   questions ("eval": the same per-search switches, plus fusion_weights and the fusion lists); it
-#                   writes models to the database, not here
+#                   questions ("eval": the same per-search switches, plus fusion_weights, the fusion lists, the
+#                   route of an "auto" search, /eval/embed and /eval/route-labels); it writes models to the
+#                   database, not here
 #   "ml": true      reads the model registry and sets overrides (GET /ml/models, PUT /ml/models/{kind}; README
 #                   "ML models"); admin implies it. Give it to moks-cms when its ML card arrives.
 #   rag-admin       index versions (/admin/*); issue its token only when needed

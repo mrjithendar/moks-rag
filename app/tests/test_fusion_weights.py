@@ -20,7 +20,7 @@ from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.hybrid.fusion import reciprocal_rank_fusion
 
 from rag_api.eval import Question
-from rag_api.ml import job
+from rag_api.ml import job, judge
 from rag_api.ml.artifacts import pack, unpack
 from rag_api.ml.kinds import KINDS
 from rag_api.ml.models import fusion_weights as fw
@@ -92,14 +92,15 @@ def question(i: int, knows: str) -> fw.Asked:
 
 
 def test_mcnemar_and_the_activation_rule() -> None:
-    assert fw.mcnemar([True] * 5, [False] * 5) == {"model_only": 5, "rule_only": 0, "p": 0.03125}
-    assert fw.mcnemar([True] * 3 + [False] * 3, [False] * 3 + [True] * 3)["p"] == 0.65625
-    assert fw.mcnemar([True, False], [True, False]) == {"model_only": 0, "rule_only": 0, "p": 1.0}
+    assert judge.mcnemar([True] * 5, [False] * 5) == {"model_only": 5, "rule_only": 0, "p": 0.03125}
+    assert judge.mcnemar([True] * 3 + [False] * 3, [False] * 3 + [True] * 3)["p"] == 0.65625
+    same = judge.mcnemar([True, False], [True, False])
+    assert same == {"model_only": 0, "rule_only": 0, "p": 1.0}
 
-    assert fw.beats([2] * 5, [4] * 5)[0]  # five questions into the top 3: p 0.031
-    assert not fw.beats([2] * 4, [4] * 4)[0]  # four could be chance: p 0.0625
+    assert judge.beats([2] * 5, [4] * 5)[0]  # five questions into the top 3: p 0.031
+    assert not judge.beats([2] * 4, [4] * 4)[0]  # four could be chance: p 0.0625
     # Significant at 3, but the rule's MRR is higher (it puts the other questions first): no.
-    assert not fw.beats([2] * 5 + [5] * 10, [4] * 5 + [1] * 10)[0]
+    assert not judge.beats([2] * 5 + [5] * 10, [4] * 5 + [1] * 10)[0]
 
 
 def test_the_search_and_its_held_out_test() -> None:

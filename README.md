@@ -660,10 +660,11 @@ Each repository logs a `repo_index_repo` line (files, indexed, unchanged, reject
 | `POST /ingest` | write on `collection` | JSON or multipart (`file` via docling-serve). **`doc_id` is required**: sending the same `doc_id` again replaces the document. The answer has `unchanged: true` when the stored version was identical (nothing embedded or written). A chunk too long for bge-m3's context is refused with 422 instead of being embedded from its start only. A file docling-serve does not convert completely (a page it cannot parse, a document timeout) is refused with 422 too: nothing is indexed and a stored version stays. |
 | `DELETE /documents/{doc_id}?collection=…` | write | **`collection` is required** (`all` = every collection the caller may write). `doc_id` may contain `/`. Also `DELETE /documents?doc_id=…&collection=…`. |
 | `POST /documents/list` | read | `{collection, filters}` → `{doc_ids}`: every stored doc_id, or those whose metadata matches every filter exactly (a syncing caller finds what it no longer has). |
-| `POST /query` | read | Each source has `score` (rank fusion: orders one answer only), **`dense_score`** (cosine similarity, comparable across queries) and `rerank_score` when the reranker ran. `min_dense_score` drops chunks below a cosine floor. `filters` match payload fields exactly (not `text` or `document*`; the first filter on a field indexes it). `model` must be `DEFAULT_LLM_MODEL` or `FAST_LLM_MODEL`. `rerank`: `default` (the deployment's `RERANKER_ENABLED`), `off` (any reader), `on` (needs `"eval"`); `rerank_candidates` (needs `"eval"`) overrides `RERANKER_CANDIDATES` for the search. `fusion_weights` (needs `"eval"`), `[dense, sparse]`, fuses this search by weighted RRF (`[1, 1]` = plain RRF) and `include_fusion_lists` (needs `"eval"`) returns the two candidate lists that were fused. The answer says `reranker` (applied, off, unavailable, busy, timeout, error), `rerank_candidates` (how many it read), `timings_ms` (`embed_query`, `search`, and `rerank` when the model ran), `request_id` (the caller's `X-Request-ID` or rag-api's own; `POST /feedback` refers to it), `min_dense_score` (the floor applied), `fusion_weights` (the RRF weights applied; `null` = plain RRF), `fusion_lists` (when asked) and `ml` (what decided each model-backed step, [ML models](#ml-models)). Without a `min_dense_score` or `fusion_weights` of its own, a search uses the model of that kind when it is active. |
+| `POST /query` | read | Each source has `score` (rank fusion: orders one answer only), **`dense_score`** (cosine similarity, comparable across queries) and `rerank_score` when the reranker ran. `min_dense_score` drops chunks below a cosine floor. `filters` match payload fields exactly (not `text` or `document*`; the first filter on a field indexes it). `model` must be `DEFAULT_LLM_MODEL` or `FAST_LLM_MODEL`. `rerank`: `default` (the deployment's `RERANKER_ENABLED`), `off` (any reader), `on` (needs `"eval"`); `rerank_candidates` (needs `"eval"`) overrides `RERANKER_CANDIDATES` for the search. `fusion_weights` (needs `"eval"`), `[dense, sparse]`, fuses this search by weighted RRF (`[1, 1]` = plain RRF) and `include_fusion_lists` (needs `"eval"`) returns the two candidate lists that were fused. `collection: "auto"` searches without naming a collection: the router's one collection when it is confident, otherwise every collection the caller may read, merged by dense score ([router](#router)); `route` (needs `"eval"`) forces `all` or one collection. Every source says its `collection`. The answer says `reranker` (applied, off, unavailable, busy, timeout, error), `rerank_candidates` (how many it read), `timings_ms` (`embed_query`, `search`, and `rerank` when the model ran), `request_id` (the caller's `X-Request-ID` or rag-api's own; `POST /feedback` refers to it), `min_dense_score` (the floor applied), `fusion_weights` (the RRF weights applied; `null` = plain RRF), `fusion_lists` (when asked), for `"auto"` `collections`, `route` and `searched` (per collection: hits, floor, fusion), and `ml` (what decided each model-backed step, [ML models](#ml-models)). Without a `min_dense_score` or `fusion_weights` of its own, a search uses the model of that kind when it is active. |
 | `GET /v1/models`, `POST /v1/chat/completions` | read on the model's collection | OpenAI-compatible, for Open WebUI. Follow-ups are rewritten into a standalone search query with `FAST_LLM_MODEL` (`CONDENSE_FOLLOWUPS`). Open WebUI's background tasks (title, tags, follow-ups: messages starting `### Task:`) skip retrieval and use `FAST_LLM_MODEL`. |
 | `GET /admin/collections`, `POST /admin/collections/{name}/rebuild`, `…/promote`, `DELETE /admin/physical/{name}` | admin | [Index versions](#index-versions). |
 | `POST /feedback` | read on `collection` | `{request_id, collection, doc_id, label: relevant\|partly_relevant\|not_relevant, chunk_id?, source?, note?}`: one judgement per search, document and `source` (sending it again replaces it). 503 without a database ([ML data](#ml-data)). |
+| `POST /eval/embed`, `POST /eval/route-labels` | `"eval"` | The router's training data: `{texts: [...]}` → dense query vectors, computed as searches compute them; `{queries: [...]}` → `FAST_LLM_MODEL`'s label for each, the collection that answers it or `none` (502 when its reply is not the JSON asked for). |
 | `POST /eval/draft` | read on `collection` and `"eval"` | `{collection, kind: answerable\|no-answer, doc_id?, pick?, count?}`: `FAST_LLM_MODEL` drafts eval questions from one stored passage of `doc_id` (answerable; `chunk_index` says which) or from the collection's doc_ids (no-answer). 404 for a missing document or an empty collection, 502 when the model's reply is not the JSON asked for ([Eval sets](#eval-sets)). |
 | `GET /ml/models`, `PUT /ml/models/{kind}` | `"ml"` or admin | The model registry: per kind and collection what searches use (model or rule, and why), the override and the versions; set an override `{override: auto\|rule\|model, collection: "*"\|<collection>}`, live ([ML models](#ml-models)). |
 | `GET /admin/reranker` | `"eval"` or admin | The reranker's switch, model (loaded, load error) and limits, and where rag-api runs: CPU architecture, int8 CPU features, container CPU limit, the node's CPUs ([Retrieval evaluation](#retrieval-evaluation)). |
@@ -674,7 +675,7 @@ Errors name the dependency that failed: `503` unreachable, `504` too slow, `429`
 
 ## Access: per-service tokens
 
-Every caller can get its own token, limited by the access policy in `deploy/k8s/rag-api/rag-api.yaml` (ConfigMap `rag-api-access`): `moks-cms` writes `cms_content`; `moks-seo-agent` writes `seo_intel` and reads `cms_content`; `moks-sre-agent` writes `sre_knowledge`; `repo-indexer` writes `github_repos`; `rag-playground` signs in to the Docling Playground and writes `github_repos`; `open-webui` reads everything; `rag-eval` (the evaluation job) reads everything and has `"eval"`: it may force the reranker on or off per search, read `GET /admin/reranker` and draft eval questions (`POST /eval/draft`); `rag-ml` (the training job) reads everything and has `"eval"` (it sets `fusion_weights` and reads the fusion lists); `rag-admin` may use `/admin/*` (admin implies `"eval"` and `"ml"`). `"ml": true` lets a service read the model registry and set overrides without index admin (moks-cms's ML card, later). With its own token, a caller's logs and metrics carry the token's service, whatever `X-Service-Name` says.
+Every caller can get its own token, limited by the access policy in `deploy/k8s/rag-api/rag-api.yaml` (ConfigMap `rag-api-access`): `moks-cms` writes `cms_content`; `moks-seo-agent` writes `seo_intel` and reads `cms_content`; `moks-sre-agent` writes `sre_knowledge`; `repo-indexer` writes `github_repos`; `rag-playground` signs in to the Docling Playground and writes `github_repos`; `open-webui` reads everything; `rag-eval` (the evaluation job) reads everything and has `"eval"`: it may force the reranker on or off per search, read `GET /admin/reranker` and draft eval questions (`POST /eval/draft`); `rag-ml` (the training job) reads everything and has `"eval"` (it sets `fusion_weights` and an `"auto"` search's `route`, reads the fusion lists, embeds and labels queries); `rag-admin` may use `/admin/*` (admin implies `"eval"` and `"ml"`). `"ml": true` lets a service read the model registry and set overrides without index admin (moks-cms's ML card, later). With its own token, a caller's logs and metrics carry the token's service, whatever `X-Service-Name` says.
 
 The 0.1.0 shared `RAG_BEARER_TOKEN` keeps full access while `RAG_SHARED_TOKEN_ENABLED` is `"true"`, so nothing breaks during the move. To move one caller (no code change in the caller: each one already reads its token from its own Secret):
 
@@ -740,7 +741,7 @@ rag-api serves Prometheus metrics on `:9464` (`METRICS_PORT`), never routed by t
 | `rag_api_collection_info{collection,physical,mode}` | which physical collection each alias serves |
 | `rag_api_reranks_total{outcome}` | reranker outcomes per search (applied, off, unavailable, busy, timeout, error) |
 | `rag_api_ml_decisions_total{kind,collection,mode}` | searches that consulted a model kind, by what they used: `model`, `rule`, or `request` (their own value) |
-| `rag_api_ml_fallbacks_total{kind,collection}` | searches where the model's (or the request's) value failed and the rule was used instead (`fusion_weights`: Qdrant refused the weights) |
+| `rag_api_ml_fallbacks_total{kind,collection}` | searches where the model's (or the request's) value failed and the rule was used instead (`fusion_weights`: Qdrant refused the weights; `router`: the router could not route) |
 | `rag_api_db_writes_total{table,outcome}` | rows written to database `rag` ([ML data](#ml-data)); `error` never fails a search |
 | `rag_api_db_up`, `rag_eval_recall_at_3{collection}`, `rag_eval_last_run_timestamp_seconds{collection}`, `rag_eval_recall_at_3_floor{collection}` | read from the database at each scrape (only with `DATABASE_URL`): it answered; the latest live eval run's Recall@3 and when it finished; your alert floor |
 
@@ -907,10 +908,11 @@ answers 503 (`dependency: postgres`) when it does not answer.
 
 | Table | Written by | What |
 | --- | --- | --- |
-| `rag_query_log` | rag-api, every search (`POST /query`, chat) while `QUERY_LOG_ENABLED`, except `QUERY_LOG_EXCLUDE_SERVICES` | `request_id`, service (the token's owner), endpoint, collection, the query (chat: the standalone search query), `top_k`, floor, filters; `results`: per returned chunk its rank, `doc_id`, chunk, fused, dense and rerank scores; `decisions` (reranker outcome, forced or not, candidates); `timings` |
+| `rag_query_log` | rag-api, every search (`POST /query`, chat) while `QUERY_LOG_ENABLED`, except `QUERY_LOG_EXCLUDE_SERVICES` | `request_id`, service (the token's owner), endpoint, collection, the query (chat: the standalone search query), `top_k`, floor, filters; `results`: per returned chunk its rank, `doc_id`, collection, chunk, fused, dense and rerank scores; `decisions` (reranker outcome, forced or not, candidates, what decided the floor, fusion and, for `"auto"`, the route); `timings` |
 | `rag_feedback` | `POST /feedback` | grade 2 relevant, 1 partly, 0 not relevant, per search (`request_id`), service, document and `source` |
 | `rag_eval_runs` | `rag_api.eval --store` (CronJob rag-eval, weekly) | one row per pass: `live` (rag-api's settings), `rerank-off`, `rerank-on[@N]` with the verdict; metrics, the server's reranker status, the model check |
 | `rag_ml_models`, `rag_ml_overrides` | the training job (CronJob rag-ml) and `PUT /ml/models/{kind}` | every trained version with its held-out metrics and the rule's, and the owner's overrides ([ML models](#ml-models)) |
+| `rag_ml_labels` | the training job | teacher labels (the router's: which collection answers a query), keyed by the text's sha256, never the text, so no text is labelled twice; delete a kind's rows to label again |
 
 **Training reads features as serving saw them.** A search's scores are stored with it and never recomputed, so a model
 trained later learns from what was known at query time. Feedback counts only together with its logged search (same
@@ -960,13 +962,14 @@ moks-rag's models follow the rules of moks-cms's (seo-agent `app/seo_ml/`, its d
 - **A search never fails because of a model**: it falls back to the rule and says why.
 
 **Model kinds.** Each is a module in `app/src/rag_api/ml/models/` that registers its name, collections, rule and
-loader (`ml/kinds.py`) and its trainer (`ml/job.py`). The next phases add a query router and a LightGBM ranker on
-feedback.
+loader (`ml/kinds.py`) and its trainer (`ml/job.py`). The next phase adds a LightGBM ranker on feedback. Every kind
+that ranks documents is judged the same way (`ml/judge.py`).
 
 | Kind | Decides | Rule | Trained on |
 | --- | --- | --- | --- |
 | `min_dense_score` | a cosine floor per collection: chunks less similar than it are dropped, so a question the collection cannot answer gets nothing convincing | no floor (`POST /query`), `DEFAULT_MIN_DENSE_SCORE` (chat) | the collection's eval set ([below](#min_dense_score)) |
 | `fusion_weights` | how much the dense list (bge-m3 cosine) and the sparse list (lexical) count when hybrid search fuses them, per collection | plain RRF, both alike | the collection's eval set ([below](#fusion_weights)) |
+| `router` (one model, `"*"`) | which collection a search without one (`"auto"`) reads | every collection the caller may read, merged by dense score | the query log labelled by Haiku; judged on every confirmed eval set ([below](#router)) |
 
 A request's own value always wins over the model and the rule (`min_dense_score` in the request, `-1` = no floor;
 `fusion_weights`, for services with `"eval"`, `[1, 1]` = plain RRF). Every `POST /query` answer says what decided each
@@ -1029,6 +1032,37 @@ and chat alike (`"fusion_weights": [d, s]` in the answer, `"ml": {"fusion_weight
 the weights, the search runs with plain RRF and says `"rule (model failed)"`; rag-api logs `ml_fallback` and counts
 `rag_api_ml_fallbacks_total`. A query without sparse terms has one list and nothing to weigh. To stop it:
 `PUT /ml/models/fusion_weights` `{"override": "rule"}`.
+
+#### router
+
+`POST /query` with `"collection": "auto"` names no collection. The rule searches every collection the caller may read,
+each with its own floor and fusion, and merges the hits by dense score (a fused score only orders one collection's).
+The model is one multinomial logistic regression for every collection (`"*"`) on the query's bge-m3 vector, the one
+the search computes anyway: no LLM call and no second embedding per search. When its likeliest collection reaches the
+threshold it was trained with (and the caller may read it), only that collection is searched, exactly as a search
+naming it; otherwise the rule. Nothing calls `"auto"` yet: it is there for callers that do not know where the answer is.
+
+- **Teacher**: `FAST_LLM_MODEL` (Haiku), asked through rag-api (`POST /eval/route-labels`) which collection answers each
+  distinct query of the query log (`rag_query_log`, POST /query and chat): the queries callers really ask, sent to the
+  same provider that answers chats. Each is labelled once: `rag_ml_labels` keeps the label under the text's sha256,
+  never the text. Queries labelled `none`, or with a collection that has no confirmed eval set, are left out; so are
+  texts equal to an eval question.
+- **Student**: scikit-learn's `LogisticRegression`, C chosen on its default grid by 5-fold stratified cross-validation
+  (no shuffling) on log loss (the probabilities decide the routing), on vectors from `POST /eval/embed`. Stored as
+  numpy arrays; rag-api computes the softmax itself, and the trainer stops if it differs from scikit-learn's.
+- **Held out**: the answerable questions of the confirmed eval sets, never trained on, each asked of every collection
+  (`route: "all"`, the rule) and of the router's likeliest collection only. The threshold comes from leave-one-out:
+  each question judged with the threshold chosen on the others, among 0, the midpoints between their probabilities
+  and "never" (most questions in the top 3, then the highest MRR, then the highest threshold). It beats the rule as
+  every kind does ([fusion_weights](#fusion_weights)): McNemar p < 0.05 on hits at 3, MRR not lower.
+- **Needs** confirmed eval sets for at least two collections ([Eval sets](#eval-sets); today only `cms_content`) and
+  at least 40 teacher-labelled queries for each of them. Until then a `collecting_data` row says what is missing.
+- **Metrics** (`GET /ml/models`): classes, threshold, training queries per collection, how many were labelled this
+  run, the student's C, cross-validated log loss and agreement with the teacher, routing accuracy on the eval
+  questions, held-out Recall@k, MRR, McNemar, the share of questions routed.
+
+A router that fails (a vector of another size, say) is the rule, `"rule (model failed)"`, counted in
+`rag_api_ml_fallbacks_total{kind="router"}`. To stop it: `PUT /ml/models/router` `{"override": "rule"}`.
 
 ### Model or rule (`ml/registry.py`)
 

@@ -20,7 +20,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import ValidationError
 
-from rag_api import __version__, drafting, metrics, playground
+from rag_api import __version__, drafting, labeling, metrics, playground
 from rag_api.auth import (
     AccessLogMiddleware,
     AuthDep,
@@ -57,6 +57,8 @@ from rag_api.models import (
     DeleteDocumentResponse,
     EvalDraftRequest,
     EvalDraftResponse,
+    EvalEmbedRequest,
+    EvalEmbedResponse,
     FeedbackRequest,
     FeedbackResponse,
     IngestJSONRequest,
@@ -71,6 +73,8 @@ from rag_api.models import (
     QueryResponse,
     RerankerStatusResponse,
     RetrievedChunk,
+    RouteLabelsRequest,
+    RouteLabelsResponse,
 )
 from rag_api.prompts import (
     DEFAULT_QUERY_PROMPT,
@@ -86,6 +90,7 @@ logger = logging.getLogger("rag_api.main")
 
 _FILTER_KEY = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 FUSION = "fusion_weights"  # the model kind that weighs dense against sparse in rank fusion
+ROUTER = "router"  # the model kind that picks the collection of an "auto" search
 
 
 def weights_list(weights: tuple[float, float] | None) -> list[float] | None:
@@ -99,8 +104,13 @@ class Retrieval:
     chunks: list[RetrievedChunk]
     reranked: Reranked
     timings: dict[str, float]
-    hybrid: Hybrid
-    fusion_from: str  # what decided the fusion weights: QueryResponse.ml["fusion_weights"]
+    decisions: dict[str, Any]  # its model-backed steps, as the query log stores them
+    hybrid: Hybrid | None = None  # one collection's search
+    fusion_from: str = "rule"  # what decided its fusion weights: QueryResponse.ml["fusion_weights"]
+    collections: list[str] | None = None  # "auto": the collections searched
+    route: dict[str, Any] | None = None  # "auto": the router's choice
+    searched: list[dict[str, Any]] | None = None  # "auto": per collection searched
+    router_from: str | None = None  # "auto": QueryResponse.ml["router"]
 
 
 def _extract_answer_and_usage(
@@ -301,6 +311,47 @@ def create_app(
 
     # --- Helpers ---
 
+    async def search_one(
+        request: Request,
+        principal: Principal,
+        collection: str,
+        dense: list[float],
+        sparse: Any,
+        *,
+        top_k: int,
+        filters: dict[str, Any] | None,
+        min_dense_score: float | None,
+        fusion_weights: tuple[float, float] | None,
+        fusion_lists: bool = False,
+    ) -> tuple[Hybrid, str]:
+        """One collection's hybrid search, fused with the request's weights, else the
+        fusion_weights model's or plain RRF (its rule). Weights Qdrant refuses fall back to plain
+        RRF, said and counted. Returns the search and what decided its fusion."""
+        weights, fusion_from = ml_choice(request, FUSION, collection, fusion_weights, rule=None)
+        hybrid = await request.app.state.qdrant.hybrid_search(
+            collection=collection,
+            dense_vector=dense,
+            sparse_vector=sparse,
+            top_k=top_k,
+            filters=filters,
+            min_dense_score=min_dense_score,
+            fusion_weights=weights,
+            with_lists=fusion_lists,
+        )
+        if hybrid.fallback is not None:
+            metrics.ML_FALLBACKS.labels(kind=FUSION, collection=collection).inc()
+            log_event(
+                "ml_fallback",
+                request_id=principal.request_id,
+                kind=FUSION,
+                collection=collection,
+                decided_by=fusion_from,
+                reason=hybrid.fallback,
+            )
+            failed = "request" if fusion_from == "request" else "model"
+            fusion_from = f"rule ({failed} failed)"
+        return hybrid, fusion_from
+
     async def retrieve(
         request: Request,
         principal: Principal,
@@ -327,31 +378,20 @@ def create_app(
         dense, sparse = await state.embeddings.embed_query(query)
         timings["embed_query"] = round((time.perf_counter() - started) * 1000, 2)
         gate: RerankGate = state.reranker
-        weights, fusion_from = ml_choice(request, FUSION, collection, fusion_weights, rule=None)
         started = time.perf_counter()
-        hybrid = await state.qdrant.hybrid_search(
-            collection=collection,
-            dense_vector=dense,
-            sparse_vector=sparse,
+        hybrid, fusion_from = await search_one(
+            request,
+            principal,
+            collection,
+            dense,
+            sparse,
             top_k=gate.candidates(top_k, force=rerank, candidates=rerank_candidates),
             filters=filters,
             min_dense_score=min_dense_score,
-            fusion_weights=weights,
-            with_lists=fusion_lists,
+            fusion_weights=fusion_weights,
+            fusion_lists=fusion_lists,
         )
         timings["search"] = round((time.perf_counter() - started) * 1000, 2)
-        if hybrid.fallback is not None:
-            metrics.ML_FALLBACKS.labels(kind=FUSION, collection=collection).inc()
-            log_event(
-                "ml_fallback",
-                request_id=principal.request_id,
-                kind=FUSION,
-                collection=collection,
-                decided_by=fusion_from,
-                reason=hybrid.fallback,
-            )
-            failed = "request" if fusion_from == "request" else "model"
-            fusion_from = f"rule ({failed} failed)"
         reranked = await gate.rerank(query, hybrid.chunks, top_k, force=rerank)
         if reranked.seconds is not None:
             timings["rerank"] = round(reranked.seconds * 1000, 2)
@@ -360,7 +400,140 @@ def create_app(
         ).inc()
         if not reranked.chunks:
             metrics.ZERO_HITS.labels(service=principal.metrics_service, collection=collection).inc()
-        return Retrieval(reranked.chunks, reranked, timings, hybrid, fusion_from)
+        decisions = {FUSION: fusion_from, "fusion_weights_used": weights_list(hybrid.weights)}
+        return Retrieval(
+            reranked.chunks, reranked, timings, decisions, hybrid=hybrid, fusion_from=fusion_from
+        )
+
+    def route_query(
+        request: Request, principal: Principal, readable: list[str], dense: list[float], route: str
+    ) -> tuple[list[str], str, dict[str, Any]]:
+        """The collections an "auto" search reads, what decided it, and the router's choice. The
+        rule: every collection the caller may read. The router's model: only its likeliest
+        collection, when its probability reaches the threshold it was trained with (and the
+        caller may read it); otherwise the rule. A router that fails is the rule, said and
+        counted."""
+        if route != "default":  # the request's own route (eval): "all", or one collection
+            metrics.ML_DECISIONS.labels(kind=ROUTER, collection=GLOBAL, mode="request").inc()
+            if route == "all":
+                return readable, "request", {"to": None}
+            if route not in readable:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Service '{principal.service}' may not read collection '{route}'",
+                )
+            return [route], "request", {"to": route}
+        decision = request.app.state.models.decide(ROUTER, GLOBAL)
+        metrics.ML_DECISIONS.labels(kind=ROUTER, collection=GLOBAL, mode=decision.mode).inc()
+        if decision.mode != "model":
+            return readable, decision.label, {"to": None}
+        router = decision.model
+        try:
+            best, probability = router.route(dense)
+        except Exception as exc:  # noqa: BLE001 - a model never fails a search
+            metrics.ML_FALLBACKS.labels(kind=ROUTER, collection=GLOBAL).inc()
+            log_event(
+                "ml_fallback",
+                request_id=principal.request_id,
+                kind=ROUTER,
+                collection=GLOBAL,
+                decided_by=decision.label,
+                reason=f"{type(exc).__name__}: {exc}"[:300],
+            )
+            return readable, "rule (model failed)", {"to": None}
+        choice: dict[str, Any] = {
+            "to": None,
+            "best": best,
+            "probability": round(probability, 4),
+            "threshold": router.threshold,
+        }
+        if best in readable and probability >= router.threshold:
+            choice["to"] = best
+            return [best], decision.label, choice
+        return readable, decision.label, choice
+
+    async def retrieve_auto(
+        request: Request,
+        principal: Principal,
+        *,
+        query: str,
+        top_k: int,
+        filters: dict[str, Any] | None,
+        min_dense_score: float | None,
+        endpoint: str,
+        rerank: bool | None = None,
+        rerank_candidates: int | None = None,
+        route: str = "default",
+    ) -> Retrieval:
+        """An "auto" search: the query is embedded once, the router picks the collections
+        (route_query), each is searched with its own floor and fusion (a request's floor wins),
+        and the hits are merged by dense score (a fused score only orders one collection's), then
+        reranked."""
+        _check_filters(filters)
+        readable = [c for c in COLLECTIONS if principal.can_read(c)]
+        if not readable:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Service '{principal.service}' may not read any collection",
+            )
+        state = request.app.state
+        timings: dict[str, float] = {}
+        started = time.perf_counter()
+        dense, sparse = await state.embeddings.embed_query(query)
+        timings["embed_query"] = round((time.perf_counter() - started) * 1000, 2)
+        targets, router_from, choice = route_query(request, principal, readable, dense, route)
+        gate: RerankGate = state.reranker
+        candidates = gate.candidates(top_k, force=rerank, candidates=rerank_candidates)
+        searched: list[dict[str, Any]] = []
+        merged: list[RetrievedChunk] = []
+        started = time.perf_counter()
+        for collection in targets:
+            floor, floor_from = ml_choice(
+                request, "min_dense_score", collection, min_dense_score, rule=None
+            )
+            hybrid, fusion_from = await search_one(
+                request,
+                principal,
+                collection,
+                dense,
+                sparse,
+                top_k=candidates,
+                filters=filters,
+                min_dense_score=floor,
+                fusion_weights=None,
+            )
+            merged.extend(hybrid.chunks)
+            searched.append(
+                {
+                    "collection": collection,
+                    "hits": len(hybrid.chunks),
+                    "min_dense_score": floor,
+                    "min_dense_score_from": floor_from,
+                    "fusion_weights": weights_list(hybrid.weights),
+                    "fusion_weights_from": fusion_from,
+                }
+            )
+        timings["search"] = round((time.perf_counter() - started) * 1000, 2)
+        if len(targets) > 1:  # one collection keeps its own (fused) order: a plain search of it
+            merged.sort(key=lambda c: 2.0 if c.dense_score is None else -c.dense_score)
+        reranked = await gate.rerank(query, merged[:candidates], top_k, force=rerank)
+        if reranked.seconds is not None:
+            timings["rerank"] = round(reranked.seconds * 1000, 2)
+        metrics.RETRIEVALS.labels(
+            service=principal.metrics_service, collection="auto", endpoint=endpoint
+        ).inc()
+        if not reranked.chunks:
+            metrics.ZERO_HITS.labels(service=principal.metrics_service, collection="auto").inc()
+        return Retrieval(
+            reranked.chunks,
+            reranked,
+            timings,
+            {ROUTER: router_from, "route": choice, "searched": searched},
+            collections=targets,
+            route=choice,
+            searched=searched,
+            router_from=router_from,
+        )
 
     def ml_choice(
         request: Request, kind: str, collection: str, requested: Any, rule: Any
@@ -411,8 +584,7 @@ def create_app(
                     "rerank": rerank_mode,
                     "rerank_candidates": found.reranked.candidates,
                     "min_dense_score": floor_source,
-                    FUSION: found.fusion_from,
-                    "fusion_weights_used": weights_list(found.hybrid.weights),
+                    **found.decisions,
                 },
                 "results": [
                     {
@@ -423,6 +595,7 @@ def create_app(
                         "score": c.score,
                         "dense_score": c.dense_score,
                         "rerank_score": c.rerank_score,
+                        "collection": c.collection,
                     }
                     for rank, c in enumerate(found.chunks, start=1)
                 ],
@@ -770,7 +943,14 @@ def create_app(
     async def query_rag(
         payload: QueryRequest, request: Request, principal: Principal = AuthDep
     ) -> QueryResponse:
-        principal.require_read(payload.collection)
+        auto = payload.collection == "auto"
+        if not auto:
+            principal.require_read(payload.collection)
+        elif payload.fusion_weights is not None or payload.include_fusion_lists:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail='fusion_weights and include_fusion_lists need one collection, not "auto"',
+            )
         if payload.model is not None and payload.model not in cfg.allowed_llm_models():
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -786,25 +966,47 @@ def create_app(
             principal.require_evaluate("set fusion_weights")
         if payload.include_fusion_lists:
             principal.require_evaluate("read the fusion lists (include_fusion_lists)")
+        if payload.route != "default":
+            principal.require_evaluate(f'choose the route ("route": "{payload.route}")')
         force = {"on": True, "off": False}.get(payload.rerank)
-        floor, floor_source = ml_choice(
-            request, "min_dense_score", payload.collection, payload.min_dense_score, rule=None
-        )
-        found = await retrieve(
-            request,
-            principal,
-            collection=payload.collection,
-            query=payload.query,
-            top_k=payload.top_k,
-            filters=payload.filters,
-            min_dense_score=floor,
-            endpoint="query",
-            rerank=force,
-            rerank_candidates=payload.rerank_candidates,
-            fusion_weights=payload.fusion_weights,
-            fusion_lists=payload.include_fusion_lists,
-        )
+        if auto:
+            # Each collection searched decides its own floor (searched[].min_dense_score_from).
+            floor = payload.min_dense_score
+            floor_source = "request" if floor is not None else "per collection"
+            found = await retrieve_auto(
+                request,
+                principal,
+                query=payload.query,
+                top_k=payload.top_k,
+                filters=payload.filters,
+                min_dense_score=floor,
+                endpoint="query",
+                rerank=force,
+                rerank_candidates=payload.rerank_candidates,
+                route=payload.route,
+            )
+            ml = {ROUTER: found.router_from or "rule"}
+        else:
+            floor, floor_source = ml_choice(
+                request, "min_dense_score", payload.collection, payload.min_dense_score, rule=None
+            )
+            found = await retrieve(
+                request,
+                principal,
+                collection=payload.collection,
+                query=payload.query,
+                top_k=payload.top_k,
+                filters=payload.filters,
+                min_dense_score=floor,
+                endpoint="query",
+                rerank=force,
+                rerank_candidates=payload.rerank_candidates,
+                fusion_weights=payload.fusion_weights,
+                fusion_lists=payload.include_fusion_lists,
+            )
+            ml = {"min_dense_score": floor_source, FUSION: found.fusion_from}
         sources, reranked, timings = found.chunks, found.reranked, found.timings
+        hybrid = found.hybrid
 
         llm_model = payload.model or cfg.default_llm_model
         answer: str | None = None
@@ -841,8 +1043,9 @@ def create_app(
             timings_ms=timings,
             min_dense_score=floor,
             min_dense_score_from=floor_source,
-            fusion_weights=weights_list(found.hybrid.weights),
-            fusion_weights_from=found.fusion_from,
+            ml=ml,
+            collections=found.collections,
+            fusion_weights=weights_list(hybrid.weights) if hybrid else None,
         )
         record_search(
             request,
@@ -869,9 +1072,12 @@ def create_app(
             timings_ms=timings,
             request_id=principal.request_id,
             min_dense_score=floor,
-            fusion_weights=weights_list(found.hybrid.weights),
-            fusion_lists=found.hybrid.lists,
-            ml={"min_dense_score": floor_source, FUSION: found.fusion_from},
+            fusion_weights=weights_list(hybrid.weights) if hybrid else None,
+            fusion_lists=hybrid.lists if hybrid else None,
+            collections=found.collections,
+            route=found.route,
+            searched=found.searched,
+            ml=ml,
         )
 
     # --- Relevance feedback (db.py, README "ML data") ---
@@ -1307,6 +1513,44 @@ def create_app(
             questions=questions,
             **extra,
         )
+
+    # --- The router's training data (ml/models/router.py, README "ML models") ---
+
+    @app.post("/eval/embed", response_model=EvalEmbedResponse, tags=["eval"])
+    async def eval_embed(
+        payload: EvalEmbedRequest, request: Request, principal: Principal = AuthDep
+    ) -> EvalEmbedResponse:
+        """Dense query vectors, each computed exactly as a search embeds its query."""
+        principal.require_evaluate("embed texts (POST /eval/embed)")
+        embeddings = request.app.state.embeddings
+        vectors = [(await embeddings.embed_query(text))[0] for text in payload.texts]
+        return EvalEmbedResponse(model=embeddings.model, dimension=len(vectors[0]), vectors=vectors)
+
+    @app.post("/eval/route-labels", response_model=RouteLabelsResponse, tags=["eval"])
+    async def eval_route_labels(
+        payload: RouteLabelsRequest, request: Request, principal: Principal = AuthDep
+    ) -> RouteLabelsResponse:
+        """FAST_LLM_MODEL's label for each query: the collection that answers it, or "none" (the
+        router's teacher; labeling.py)."""
+        principal.require_evaluate("label queries (POST /eval/route-labels)")
+        model = cfg.fast_llm_model
+        resp = await complete(
+            request,
+            principal,
+            model=model,
+            purpose="route_labels",
+            messages=labeling.route_messages(payload.queries),
+            temperature=0.0,
+            max_tokens=1024,
+        )
+        content, _, _ = _extract_answer_and_usage(resp)
+        try:
+            labels = labeling.parse(content, len(payload.queries))
+        except ValueError as exc:
+            raise UpstreamError(
+                "litellm", f"returned no usable labels: {exc}", kind="rejected"
+            ) from exc
+        return RouteLabelsResponse(model=model, labels=labels)
 
     # --- Admin: the reranker (rerank.py, README "Retrieval evaluation") ---
 

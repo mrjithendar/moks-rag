@@ -819,6 +819,7 @@ class QdrantStore:
                     doc_id=str(payload.get("doc_id", "")),
                     score=round(float(point.score), 6),
                     dense_score=round(dense_score, 6) if dense_score is not None else None,
+                    collection=collection,
                     text=text,
                     metadata=payload,
                 )

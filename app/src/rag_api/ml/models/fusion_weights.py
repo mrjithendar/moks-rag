@@ -51,6 +51,7 @@ from rag_api.eval import SETS_DIR, Question, load_questions
 from rag_api.ml.artifacts import pack
 from rag_api.ml.evalset import TOP_K, is_no_answer, unusable
 from rag_api.ml.job import JobContext, register_trainer
+from rag_api.ml.judge import beats, changed, hit, summary
 from rag_api.ml.kinds import Kind, register_kind
 from rag_api.ml.train import register
 
@@ -58,8 +59,6 @@ NAME = "fusion_weights"
 QDRANT_RRF_K = 2  # Qdrant's default k (qdrant_client.hybrid.fusion.DEFAULT_RANKING_CONSTANT_K)
 PLAIN = (1.0, 1.0)
 GRID = tuple(2.0**e for e in range(-3, 4))  # 1/8 ... 8, per list
-HIT_AT = 3  # Recall@3, the eval's headline number
-ALPHA = Fraction(1, 20)  # 0.05, exactly: McNemar's test, one-sided
 TOLERANCE = 1e-5  # Qdrant scores in float32; rag-api rounds them to 6 decimals
 
 
@@ -224,40 +223,6 @@ class Table:
         return max(self.pairs, key=key)
 
 
-def summary(ranks: list[int | None]) -> dict[str, Any]:
-    n = len(ranks)
-    out: dict[str, Any] = {"questions": n}
-    for k in (1, 3, 5):
-        out[f"recall@{k}"] = round(sum(1 for r in ranks if r and r <= k) / n, 4) if n else 0.0
-    out["mrr"] = round(sum(1.0 / r for r in ranks if r) / n, 4) if n else 0.0
-    return out
-
-
-def hit(rank: int | None) -> bool:
-    return rank is not None and rank <= HIT_AT
-
-
-def mcnemar_p(gained: int, lost: int) -> Fraction:
-    """McNemar's exact test, one-sided: how likely chance alone would make the model find at least
-    `gained` of the gained + lost questions that only one of the two finds (exact)."""
-    n = gained + lost
-    return Fraction(sum(math.comb(n, x) for x in range(gained, n + 1)), 2**n)
-
-
-def mcnemar(model_hits: list[bool], rule_hits: list[bool]) -> dict[str, Any]:
-    gained = sum(1 for m, r in zip(model_hits, rule_hits, strict=True) if m and not r)
-    lost = sum(1 for m, r in zip(model_hits, rule_hits, strict=True) if r and not m)
-    return {"model_only": gained, "rule_only": lost, "p": round(float(mcnemar_p(gained, lost)), 6)}
-
-
-def beats(model: list[int | None], rule: list[int | None]) -> tuple[bool, dict[str, Any]]:
-    test = mcnemar([hit(r) for r in model], [hit(r) for r in rule])
-    significant = mcnemar_p(test["model_only"], test["rule_only"]) < ALPHA
-    model_rr = sum((Fraction(1, r) for r in model if r), Fraction(0))
-    rule_rr = sum((Fraction(1, r) for r in rule if r), Fraction(0))
-    return significant and model_rr >= rule_rr, test
-
-
 def leave_one_out(table: Table, asked: list[Asked]) -> dict[str, Any]:
     """Each question ranked with the pair chosen on the others; how that compares with plain RRF."""
     chosen = [table.best(leave_out=i) for i in range(len(asked))]
@@ -271,12 +236,7 @@ def leave_one_out(table: Table, asked: list[Asked]) -> dict[str, Any]:
         "metrics": {
             **summary(model),
             "mcnemar": test,
-            "gained_ids": [
-                a.id for a, m, r in zip(asked, model, rule, strict=True) if hit(m) and not hit(r)
-            ],
-            "lost_ids": [
-                a.id for a, m, r in zip(asked, model, rule, strict=True) if hit(r) and not hit(m)
-            ],
+            **changed([a.id for a in asked], model, rule),
             "chosen": {f"{d:g}:{s:g}": n for (d, s), n in Counter(chosen).most_common()},
         },
     }

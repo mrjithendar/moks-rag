@@ -76,7 +76,9 @@ async def test_migrations_apply_once_even_concurrently(pg_url: str) -> None:
             return await db.migrate(conn)
 
     first, second = await asyncio.gather(one(), one())
-    assert sorted([first, second]) == [[], ["0001_ml_data"]]  # the advisory lock serialises them
+    every = [version for version, _ in db.migration_files()]
+    assert every[:2] == ["0001_ml_data", "0002_ml_labels"]
+    assert sorted([first, second]) == [[], every]  # the advisory lock serialises them
     assert await one() == []
     tables = {
         r[0] for r in rows(pg_url, "select tablename from pg_tables where schemaname = 'public'")
@@ -478,7 +480,8 @@ async def test_ml_job_runs_trainers_against_the_database(
     monkeypatch.setattr(job, "TRAINERS", {"demo": demo_trainer})
     monkeypatch.delenv("RAG_ML_TOKEN", raising=False)
     report = await job.run(None, pg_url)
-    assert report["migrations_applied"] == ["0001_ml_data"] and report["failed"] == []
+    every = [version for version, _ in db.migration_files()]
+    assert report["migrations_applied"] == every and report["failed"] == []
     assert job.summary(report) == ["demo cms_content: v1 activated", "demo seo_intel: v1 rule_kept"]
     assert rows(pg_url, "select collection, active from rag_ml_models order by collection") == [
         ("cms_content", True),
@@ -585,3 +588,110 @@ async def test_fusion_weights_trainer_on_the_bundled_set(pg_url: str) -> None:
     assert metrics["weights"] == {"dense": 0.125, "sparse": 1.0}
     assert metrics["held_out"]["recall@3"] == 1.0 and rule["held_out"]["recall@3"] == 0.0
     assert metrics["held_out"]["mcnemar"]["model_only"] == answerable
+
+
+def router_set(path: Any, collection: str, prefix: str, answerable: int, no_answer: int) -> None:
+    lines = [f"collection: {collection}", "status: confirmed", "questions:"]
+    lines += [
+        f"  - {{id: a{i}, question: '{prefix} question {i}', expected: ['{prefix}:{i}']}}"
+        for i in range(answerable)
+    ]
+    lines += [
+        f"  - {{id: n{i}, question: '{prefix} nothing {i}', type: no-answer}}"
+        for i in range(no_answer)
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+async def test_router_trainer_against_the_database(pg_url: str, tmp_path: Any) -> None:
+    """A fake rag-api where routing helps: searched alone, a question's own collection ranks its
+    document first; searched with the others, three of theirs come first. The teacher labels by
+    the query's first word, the embeddings separate the two collections."""
+    import hashlib
+
+    import httpx
+    import numpy as np
+
+    from rag_api.ml import job
+    from rag_api.ml.models import router as rt
+
+    pytest.importorskip("sklearn", reason="the rag-ml image's scikit-learn (extra ml)")
+    home = {"blog": "cms_content", "seo": "seo_intel"}
+    teacher_calls: list[int] = []
+
+    def vector(text: str) -> list[float]:
+        axis = {"blog": 0, "seo": 1}.get(text.split()[0], 2)
+        rng = np.random.default_rng(int(hashlib.sha256(text.encode()).hexdigest()[:8], 16))
+        v = rng.normal(0, 0.05, 8)  # well apart: every eval question routes right
+        v[axis] += 1.0
+        return [float(x) for x in v]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if request.url.path == "/eval/route-labels":
+            teacher_calls.append(len(body["queries"]))
+            labels = [home.get(q.split()[0], "none") for q in body["queries"]]
+            return httpx.Response(200, json={"model": "claude-haiku-5-5", "labels": labels})
+        if request.url.path == "/eval/embed":
+            return httpx.Response(200, json={"vectors": [vector(t) for t in body["texts"]]})
+        prefix, _, number = body["query"].split()
+        mine, other = home[prefix], ({*home.values()} - {home[prefix]}).pop()
+        expected = {"collection": mine, "doc_id": f"{prefix}:{number}"}
+        if body["route"] == "all":
+            sources = [{"collection": other, "doc_id": f"x{i}"} for i in range(3)] + [expected]
+        elif body["route"] == mine:
+            sources = [expected]
+        else:
+            sources = [{"collection": other, "doc_id": "x0"}]
+        return httpx.Response(200, json={"sources": sources})
+
+    rag = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://rag")
+    router_set(tmp_path / "cms_content.yaml", "cms_content", "blog", 40, 6)
+    async with await psycopg.AsyncConnection.connect(pg_url, autocommit=True) as conn:
+        await db.migrate(conn)
+        ctx = job.JobContext(conn, make_settings(), rag)
+
+        (one_set,) = await rt.train(ctx, sets_dir=tmp_path)
+        assert one_set["status"] == "collecting_data"
+        router_set(tmp_path / "seo_intel.yaml", "seo_intel", "seo", 40, 6)
+        (no_log,) = await rt.train(ctx, sets_dir=tmp_path)
+        assert no_log["status"] == "collecting_data"
+
+        texts = [f"blog log {i}" for i in range(45)] + [f"seo log {i}" for i in range(45)]
+        texts += ["weather today", "weather tomorrow", "blog question 0"]  # none, none, an eval q
+        for i, text in enumerate(texts):
+            await conn.execute(
+                "insert into rag_query_log "
+                "(request_id, service, endpoint, collection, query, top_k) "
+                "values (%s, 'open-webui', 'query', 'auto', %s, 6)",
+                (f"r{i}", text),
+            )
+        (trained,) = await rt.train(ctx, sets_dir=tmp_path)
+        assert trained["status"] == "activated" and trained["collection"] == "*"
+        assert sum(teacher_calls) == 92  # every text once, not the eval question
+        (again,) = await rt.train(ctx, sets_dir=tmp_path)
+        assert sum(teacher_calls) == 92  # labels are kept: nothing asked again
+
+    notes = rows(
+        pg_url,
+        "select notes from rag_ml_models where kind = 'router' order by id",
+    )
+    assert "two collections or more" in notes[0][0] and "no queries yet" in notes[1][0]
+    ((metrics, rule, n, eval_set),) = rows(
+        pg_url,
+        "select metrics, rule_metrics, n_samples, eval_set from rag_ml_models "
+        "where kind = 'router' and version = 'v3'",
+    )
+    assert n == 90 and eval_set == "cms_content+seo_intel"
+    assert metrics["classes"] == ["cms_content", "seo_intel"] and metrics["labelled_now"] == 90 + 2
+    assert metrics["held_out"]["recall@3"] == 1.0 and rule["held_out"]["recall@3"] == 0.0
+    assert metrics["held_out"]["routed_share"] == 1.0 and metrics["eval_routing_accuracy"] == 1.0
+    assert metrics["student"]["teacher_agreement_cv"] > 0.9
+    (stored,) = rows(pg_url, "select count(*) from rag_ml_labels where kind = 'router'")
+    assert stored[0] == 92  # a sha256 and a label each, never the text
+    (labels_cols,) = rows(
+        pg_url,
+        "select count(*) from information_schema.columns where table_name = 'rag_ml_labels' "
+        "and column_name in ('text', 'query')",
+    )
+    assert labels_cols[0] == 0
