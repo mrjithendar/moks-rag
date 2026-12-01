@@ -27,6 +27,7 @@ from tests.conftest import (
     build_client,
     ingest,
     make_settings,
+    require_ml,
 )
 
 BASE_URL = os.environ.get("RAG_TEST_DATABASE_URL", "")
@@ -615,7 +616,7 @@ async def test_router_trainer_against_the_database(pg_url: str, tmp_path: Any) -
     from rag_api.ml import job
     from rag_api.ml.models import router as rt
 
-    pytest.importorskip("sklearn", reason="the rag-ml image's scikit-learn (extra ml)")
+    require_ml("sklearn")
     home = {"blog": "cms_content", "seo": "seo_intel"}
     teacher_calls: list[int] = []
 
@@ -695,3 +696,95 @@ async def test_router_trainer_against_the_database(pg_url: str, tmp_path: Any) -
         "and column_name in ('text', 'query')",
     )
     assert labels_cols[0] == 0
+
+
+async def test_ranker_trainer_against_the_database(pg_url: str, tmp_path: Any) -> None:
+    """Logged searches whose most similar chunk (the best dense score) sat 4th, judged relevant,
+    and the first one judged not relevant: 60 searches on the first day (120 labels), 30 on the
+    next, held out. A ranker learns to put it first; the version activates."""
+    from datetime import UTC, datetime, timedelta
+
+    from rag_api.ml import job
+    from rag_api.ml.models import ranker as rk
+
+    require_ml("lightgbm")
+    first = datetime(2026, 12, 1, 9, tzinfo=UTC)
+
+    def results(n: int) -> list[dict[str, Any]]:
+        return [
+            {
+                "rank": pos,
+                "doc_id": f"s{n}-d{pos}",
+                "chunk_index": 0,
+                "score": round(1 / (pos + 1), 6),
+                "dense_score": 0.9 if pos == 4 else 0.5 + pos / 100,
+                "rerank_score": None,
+                "collection": "cms_content",
+            }
+            for pos in range(1, 6)
+        ]
+
+    async def log_search(conn: Any, n: int, at: datetime, request_id: str | None = None) -> None:
+        rid = request_id or f"req-{n}"
+        await conn.execute(
+            "insert into rag_query_log (at, request_id, service, endpoint, collection, query, "
+            "top_k, results) values (%s, %s, 'moks-cms', 'query', 'cms_content', %s, 5, %s)",
+            (at, rid, f"question {n}", json.dumps(results(n))),
+        )
+        for doc, grade in ((f"s{n}-d4", 2), (f"s{n}-d1", 0)):
+            await conn.execute(
+                "insert into rag_feedback (at, request_id, service, collection, doc_id, grade, "
+                "source) values (%s, %s, 'moks-cms', 'cms_content', %s, %s, 'test') "
+                "on conflict do nothing",
+                (at, rid, doc, grade),
+            )
+
+    eval_path = tmp_path / "cms_content.yaml"
+    eval_path.write_text("status: draft\nquestions: []\n", encoding="utf-8")
+    async with await psycopg.AsyncConnection.connect(pg_url, autocommit=True) as conn:
+        await db.migrate(conn)
+        ctx = job.JobContext(conn, make_settings(), None)
+        draft = await rk.train_collection(ctx, "cms_content", eval_path)
+        assert draft["status"] == "collecting_data"
+        from rag_api.eval import resolve_questions
+
+        bundled = resolve_questions("cms_content")  # confirmed: the real set
+        for n in range(30):
+            await log_search(conn, n, first + timedelta(minutes=n))
+        few = await rk.train_collection(ctx, "cms_content", bundled)
+        assert few["status"] == "collecting_data"
+        for n in range(30, 60):
+            await log_search(conn, n, first + timedelta(minutes=n))
+        one_day = await rk.train_collection(ctx, "cms_content", bundled)
+        assert one_day["status"] == "collecting_data"
+        next_day = first + timedelta(days=1)
+        for n in range(60, 90):
+            await log_search(conn, n, next_day + timedelta(minutes=n))
+        # One request_id logged twice: ambiguous, never joined.
+        await log_search(conn, 90, next_day, request_id="req-89")
+        trained = await rk.train_collection(ctx, "cms_content", bundled)
+        assert trained["status"] == "activated", trained
+        others = await rk.train(ctx)  # the other collections: no eval set, collecting
+        assert {r["status"] for r in others if r["collection"] != "cms_content"} == {
+            "collecting_data"
+        }
+
+    history = rows(
+        pg_url,
+        "select notes, n_samples from rag_ml_models where kind = 'ranker' "
+        "and collection = 'cms_content' order by id",
+    )
+    assert "the eval set is draft" in history[0][0]
+    assert "60 feedback labels" in history[1][0] and "needs 100" in history[1][0]
+    assert history[1][1] == 60 and history[2][1] == 120
+    assert "no search judged on a later day" in history[2][0]
+    ((metrics, rule, n),) = rows(
+        pg_url,
+        "select metrics, rule_metrics, n_samples from rag_ml_models "
+        "where kind = 'ranker' and status = 'activated' and version = 'v4'",
+    )
+    assert n == 178 and metrics["searches"] == 89  # req-89 and its twin are left out
+    held = metrics["held_out"]
+    assert held["searches"] == 29 and held["ndcg@5"] == 1.0
+    assert rule["held_out"]["ndcg@5"] < 0.7 and held["sign"]["better"] == 29
+    assert metrics["features"] == list(rk.FEATURES)

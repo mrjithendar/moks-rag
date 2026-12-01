@@ -18,11 +18,21 @@ from rag_api.ml.artifacts import pack, unpack
 from rag_api.ml.kinds import KINDS
 from rag_api.ml.models import router as rt
 from rag_api.ml.registry import ModelRegistry
-from tests.conftest import DIM, POLICY, TOKENS, auth, build_client, ingest, make_settings, svc
+from tests.conftest import (
+    DIM,
+    POLICY,
+    TOKENS,
+    auth,
+    build_client,
+    ingest,
+    make_settings,
+    require_ml,
+    svc,
+)
 from tests.test_api import EVAL_TOKEN, FakeRecords
 from tests.test_ml import NOW, FakeStore, version
 
-sklearn = pytest.importorskip("sklearn", reason="the rag-ml image's scikit-learn (extra ml)")
+sklearn = require_ml("sklearn")
 
 # --- the student ---------------------------------------------------------------------------------
 

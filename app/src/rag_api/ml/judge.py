@@ -1,6 +1,6 @@
-"""How a model is judged against its rule on held-out ranks (README "ML models"), the same for every
-kind that ranks documents (fusion_weights, router): the rank of each question's first expected
-document, None when it was not found.
+"""How a model is judged against its rule on held-out data (README "ML models"), the same for every
+kind: on eval questions, the rank of each question's first expected document, None when it was not
+found (fusion_weights, router); on graded searches, a score per search (ranker, `sign_test`).
 
 A model beats its rule when, held out, it finds more questions in the top 3 than the rule by more
 than chance (McNemar's exact test, one-sided, p < 0.05, on the questions only one of the two finds
@@ -62,4 +62,23 @@ def changed(
     return {
         "gained_ids": [i for i, m, r in rows if hit(m) and not hit(r)],
         "lost_ids": [i for i, m, r in rows if hit(r) and not hit(m)],
+    }
+
+
+TIE = 1e-12  # graded scores closer than this are equal
+
+
+def sign_test(model: list[float], rule: list[float]) -> tuple[bool, dict[str, Any]]:
+    """For graded per-search scores (the ranker's NDCG): the model beats the rule when it scores
+    higher on more searches than chance explains (the sign test, one-sided: McNemar's binomial on
+    the searches where the two differ, p < 0.05) and its mean is not lower."""
+    pairs = list(zip(model, rule, strict=True))
+    better = sum(1 for m, r in pairs if m > r + TIE)
+    worse = sum(1 for m, r in pairs if r > m + TIE)
+    significant = mcnemar_p(better, worse) < ALPHA
+    not_lower = sum(model) >= sum(rule) - TIE * len(pairs)
+    return significant and not_lower, {
+        "better": better,
+        "worse": worse,
+        "p": round(float(mcnemar_p(better, worse)), 6),
     }

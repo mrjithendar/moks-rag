@@ -161,6 +161,9 @@ class RetrievedChunk(BaseModel):
     rerank_score: float | None = Field(
         default=None, description="Cross-encoder relevance logit, when the reranker ran"
     )
+    ranker_score: float | None = Field(
+        default=None, description="The ranker model's score, when it ordered the results"
+    )
     collection: str | None = Field(default=None, description="The collection it came from")
     text: str
     metadata: dict[str, Any] = Field(default_factory=dict)

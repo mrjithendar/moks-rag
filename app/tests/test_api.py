@@ -551,6 +551,7 @@ def test_query_log_rows(fakes: dict[str, Any]) -> None:
             "min_dense_score": "rule",  # no database: every model decision is the rule
             "fusion_weights": "rule",
             "fusion_weights_used": None,  # plain RRF
+            "ranker": "rule",
         }
         assert set(row["timings"]) == {"embed_query", "search"}
         assert row["results"] == []  # the filter matched nothing: still logged

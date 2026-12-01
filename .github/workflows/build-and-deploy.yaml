@@ -94,6 +94,7 @@ jobs:
           PLAYGROUND_E2E_REQUIRED: "1" # a missing browser fails instead of skipping
           RAG_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/postgres
           RAG_TEST_DATABASE_REQUIRED: "1" # a missing database fails instead of skipping
+          RAG_TEST_ML_REQUIRED: "1" # scikit-learn or LightGBM missing fails instead of skipping
         run: pytest -q
 
       # The runner image's Node; the playground's scripts need no packages.
