@@ -19,6 +19,8 @@ automountServiceAccountToken: false
 #                   converts into github_repos ("playground": true; add "repos": ["owner/glob*"] to limit what it
 #                   sees). rag-admin and the shared token may sign in too.
 #   open-webui      reads every collection (the four virtual models)
+#   rag-eval        the evaluation job (CronJob rag-eval, deploy/k8s/rag-eval): reads every collection; "eval" lets it
+#                   force the reranker on or off per search and read GET /admin/reranker (README "Retrieval evaluation")
 #   rag-admin       index versions (/admin/*); issue its token only when needed
 apiVersion: v1
 kind: ConfigMap
@@ -37,6 +39,7 @@ data:
       "repo-indexer": {"read": ["github_repos"], "write": ["github_repos"]},
       "rag-playground": {"read": ["github_repos"], "write": ["github_repos"], "playground": true},
       "open-webui": {"read": ["*"]},
+      "rag-eval": {"read": ["*"], "eval": true},
       "rag-admin": {"read": ["*"], "write": ["*"], "admin": true}
     }
 ---
@@ -128,7 +131,9 @@ spec:
               value: ""
             - name: DEFAULT_MIN_DENSE_SCORE # cosine floor for chat retrieval (requests can send their own)
               value: ""
-            # --- Reranker (baked into the image, off). Measure rag_api_stage_duration_seconds{stage="rerank"}. ---
+            # --- Reranker (baked into the image, off). Switch it on only after CronJob rag-eval's verdict passes
+            # (README "Retrieval evaluation"). Empty values: the owner sets the numbers. With RERANKER_THREADS empty,
+            # ONNX Runtime picks threads from the node's CPUs, which can be more than this container's CPU limit. ---
             - name: RERANKER_ENABLED
               value: "false"
             - name: RERANKER_CANDIDATES # fused results it reads; empty = top_k (reorder only)
@@ -204,12 +209,14 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          # CPU limit 2 (was 1) for the reranker: it is measured at this limit (CronJob rag-eval). The request is
+          # unchanged, so scheduling is too. Loading the reranker takes memory too (not measured here yet).
           resources:
             requests:
               cpu: 150m
               memory: 256Mi
             limits:
-              cpu: "1"
+              cpu: "2"
               memory: 768Mi
           volumeMounts:
             - name: tmp

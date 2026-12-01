@@ -1,0 +1,217 @@
+{
+  "model": "cross-encoder/ms-marco-MiniLM-L6-v2",
+  "revision": "233902d25c440f23af6f7d6e94d2946bac0bee0a",
+  "fp32": {
+    "file": "onnx/model.onnx",
+    "sha256": "5d3e70fd0c9ff14b9b5169a51e957b7a9c74897afd0a35ce4bd318150c1d4d4a"
+  },
+  "int8": {
+    "file": "onnx/model_qint8_arm64.onnx",
+    "sha256": "3573b6b9593cb2f75987a31815d409ca3dd8808629118fd20451bb1a5d90cec7"
+  },
+  "int8_scores_computed_on": {
+    "arch": "arm64",
+    "system": "Darwin",
+    "onnxruntime": "1.32.0"
+  },
+  "cases": [
+    {
+      "query": "How do I fix Istio 503 errors after enabling STRICT mTLS?",
+      "passages": [
+        "Istio 503 › After STRICT mTLS\nA 503 with UF or URX right after switching a namespace to STRICT usually means a client without a sidecar still sends plain text. Add the sidecar to the client, or keep PERMISSIVE until every caller has one.",
+        "Istio basics › PeerAuthentication\nPeerAuthentication sets the mTLS mode for workloads: STRICT accepts only mutual TLS, PERMISSIVE accepts both.",
+        "Gateway › TLS certificates\nThe ingress gateway terminates TLS with a certificate from cert-manager stored in the istio-ingress namespace.",
+        "Kubernetes services › ClusterIP\nA ClusterIP Service gives a stable virtual address inside the cluster; kube-proxy forwards it to ready endpoints.",
+        "Valkey › Sentinel\nSentinel watches the primary and promotes a replica when the primary stops answering.",
+        "Nginx › 503 Service Unavailable\nNginx answers 503 when every upstream server is marked down or the limit_req zone rejects the request.",
+        "Grafana › Dashboards\nDashboards are provisioned from JSON files by the sidecar, which watches ConfigMaps with a label.",
+        "Python › virtual environments\nCreate one with python -m venv .venv and activate it before installing packages."
+      ],
+      "fp32": [
+        5.91194,
+        -1.68663,
+        -8.69853,
+        -11.4368,
+        -11.46706,
+        -9.08213,
+        -11.43874,
+        -11.43637
+      ],
+      "int8": [
+        6.02205,
+        -1.77769,
+        -8.74237,
+        -11.43652,
+        -11.46803,
+        -9.20644,
+        -11.43587,
+        -11.43331
+      ]
+    },
+    {
+      "query": "What is the difference between Helm and Kustomize?",
+      "passages": [
+        "Helm or Kustomize › Templates versus overlays\nHelm renders Go templates from values into manifests and tracks releases; Kustomize patches plain YAML with overlays and needs no templating language.",
+        "Kustomize › Components\nA Kustomize Component is a reusable piece of kustomization that several overlays can include.",
+        "Helm › Chart repositories\nhelm repo add registers a chart repository; helm search repo lists the charts it offers.",
+        "Argo CD › Sync waves\nAnnotate resources with argocd.argoproj.io/sync-wave to order how an Application applies them.",
+        "Terraform › State\nTerraform keeps what it created in a state file; store it remotely so a team shares one copy.",
+        "Docker › Multi-stage builds\nA multi-stage Dockerfile builds in one stage and copies only the result into a small runtime image.",
+        "Linux › cron\nA crontab line has five time fields followed by the command to run.",
+        "Ansible › Roles\nA role groups tasks, handlers, templates and defaults so a playbook can reuse them."
+      ],
+      "fp32": [
+        6.99386,
+        1.31403,
+        -8.11992,
+        -11.48401,
+        -11.45774,
+        -11.38749,
+        -11.47398,
+        -11.45726
+      ],
+      "int8": [
+        6.99612,
+        1.74624,
+        -7.97828,
+        -11.46379,
+        -11.44909,
+        -11.35998,
+        -11.47594,
+        -11.45286
+      ]
+    },
+    {
+      "query": "kubectl rollout restart deployment stuck pending pods",
+      "passages": [
+        "Rollouts › Stuck in Pending\nNew pods of a rollout stay Pending when no node has the requested CPU or memory left; kubectl describe pod shows FailedScheduling with the reason. Lower the requests or add capacity, then the rollout continues.",
+        "kubectl › rollout restart\nkubectl rollout restart deployment/<name> changes the pod template annotation so the Deployment replaces every pod.",
+        "Kubernetes › PodDisruptionBudget\nA PDB limits how many pods of an application can be evicted at once during voluntary disruptions.",
+        "KEDA › ScaledObject\nKEDA scales a Deployment on external metrics and can scale it to zero when there is no work.",
+        "PostgreSQL › VACUUM\nVACUUM reclaims space from dead rows; autovacuum runs it in the background.",
+        "Git › rebase\ngit rebase replays your commits on top of another branch to keep a linear history.",
+        "Prometheus › Recording rules\nRecording rules precompute expensive queries and store the result as a new series.",
+        "Cloudflare › Cache rules\nA cache rule decides which requests Cloudflare caches and for how long."
+      ],
+      "fp32": [
+        7.22475,
+        6.06232,
+        -7.89903,
+        -11.2958,
+        -11.34712,
+        -11.36515,
+        -11.43393,
+        -11.39033
+      ],
+      "int8": [
+        7.26539,
+        6.00162,
+        -7.83322,
+        -11.33582,
+        -11.36156,
+        -11.35596,
+        -11.417,
+        -11.38725
+      ]
+    },
+    {
+      "query": "Why choose Valkey instead of Redis?",
+      "passages": [
+        "Why Valkey instead of Redis\nRedis changed its license in 2024; Valkey is the Linux Foundation fork under the BSD license, compatible with Redis clients and data.",
+        "Valkey › ACL users\nEach application gets its own ACL user limited to its database numbers, so one tenant cannot read another's keys.",
+        "Redis › Persistence\nRDB snapshots and the append-only file are Redis's two ways of keeping data across restarts.",
+        "Memcached › Eviction\nMemcached evicts the least recently used items when memory is full.",
+        "Kafka › Partitions\nA topic's partitions let consumers in a group read in parallel.",
+        "CloudNativePG › Backups\nBarman Cloud archives WAL and base backups to object storage.",
+        "HTTP › Status codes\n404 means the resource was not found; 410 that it is gone for good.",
+        "JavaScript › Promises\nawait pauses an async function until the promise settles."
+      ],
+      "fp32": [
+        8.51111,
+        -2.64564,
+        -7.01455,
+        -11.44067,
+        -11.45908,
+        -11.47117,
+        -11.46167,
+        -11.44793
+      ],
+      "int8": [
+        8.35896,
+        -2.56592,
+        -7.32876,
+        -11.43908,
+        -11.46744,
+        -11.47101,
+        -11.45845,
+        -11.43806
+      ]
+    },
+    {
+      "query": "How does a cross-encoder reranker differ from embedding retrieval?",
+      "passages": [
+        "Reranking › Cross-encoder versus bi-encoder\nEmbedding retrieval encodes the question and each passage separately and compares vectors; a cross-encoder reads the question and one passage together and scores their relevance, which is slower but more precise, so it only reorders the first candidates.",
+        "Embeddings › bge-m3\nbge-m3 produces 1024-dimensional dense vectors and runs on CPU through Ollama.",
+        "Qdrant › Hybrid search\nQdrant fuses dense and sparse prefetch results with reciprocal rank fusion.",
+        "BM25 › Term weighting\nBM25 scores a document by term frequency, saturated, and inverse document frequency.",
+        "ONNX Runtime › Threads\nintra_op_num_threads sets how many threads one operator may use.",
+        "Kubernetes › Probes\nA readiness probe failing removes the pod from its Service's endpoints.",
+        "Terraform › Modules\nA module is a folder of Terraform files called with a source and inputs.",
+        "Linux › systemd\nsystemctl enable starts a unit at boot; systemctl start starts it now."
+      ],
+      "fp32": [
+        8.88073,
+        -6.08191,
+        -11.19594,
+        -11.40664,
+        -11.31241,
+        -11.14879,
+        -11.26285,
+        -11.3137
+      ],
+      "int8": [
+        8.78338,
+        -6.37384,
+        -11.19373,
+        -11.41322,
+        -11.3288,
+        -11.17473,
+        -11.29091,
+        -11.32443
+      ]
+    },
+    {
+      "query": "How do I run Kafka on Windows?",
+      "passages": [
+        "Kafka › Partitions\nA topic's partitions let consumers in a group read in parallel.",
+        "Windows › WSL\nWSL runs a Linux distribution on Windows, with its own file system.",
+        "Kubernetes › Namespaces\nNamespaces divide one cluster between teams or applications.",
+        "Docker Desktop › Resources\nDocker Desktop limits the CPUs and memory its virtual machine may use.",
+        "Valkey › Sentinel\nSentinel watches the primary and promotes a replica when the primary stops answering.",
+        "Python › virtual environments\nCreate one with python -m venv .venv and activate it before installing packages.",
+        "Grafana › Alerting\nGrafana evaluates alert rules and sends notifications through contact points.",
+        "Git › Line endings\ncore.autocrlf converts line endings between Windows and Unix checkouts."
+      ],
+      "fp32": [
+        -1.41733,
+        -9.56628,
+        -11.33587,
+        -11.21542,
+        -11.40938,
+        -11.04745,
+        -11.29369,
+        -11.05925
+      ],
+      "int8": [
+        -1.49388,
+        -9.4947,
+        -11.3189,
+        -11.19718,
+        -11.40327,
+        -11.0456,
+        -11.29547,
+        -11.05574
+      ]
+    }
+  ]
+}

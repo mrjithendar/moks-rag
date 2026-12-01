@@ -94,6 +94,11 @@ class AccessRule(BaseModel):
     # service: "owner/name" globs such as "mrjithendar/*". Empty = every connected repository.
     playground: bool = False
     repos: list[str] = Field(default_factory=list)
+    # May switch retrieval steps per request to measure them (POST /query `rerank: "on"`,
+    # `rerank_candidates`) and read GET /admin/reranker (admin implies it). For the evaluation job
+    # (rag_api.eval, CronJob rag-eval): forcing the reranker on spends CPU the owner did not switch
+    # on for everyone.
+    eval: bool = False
 
 
 class Settings(BaseSettings):

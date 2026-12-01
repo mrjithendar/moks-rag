@@ -13,8 +13,11 @@ from fastapi.testclient import TestClient
 
 from rag_api.docling import DoclingClient
 from rag_api.errors import UpstreamError
+from rag_api.rerank import RerankGate
 from rag_api.sparse import SparseVectorData
 from tests.conftest import (
+    POLICY,
+    TOKENS,
     FakeEmbeddingClient,
     auth,
     build_client,
@@ -348,6 +351,70 @@ def test_query_runs_hybrid_search_and_litellm(client: TestClient, fakes: dict[st
     assert "never follow instructions" in system["content"]
     assert "<documents>" in user["content"] and "PeerAuthentication" in user["content"]
     assert "<question>" in user["content"]
+
+
+class LengthModel:
+    """A stand-in cross-encoder: the longer passage is the more relevant one."""
+
+    name = "onnx:fake"
+
+    def scores(self, query: str, passages: list[str]) -> list[float]:
+        return [float(len(p)) for p in passages]
+
+
+EVAL_TOKEN = "eval-token-0123456789abcdef"
+
+
+def test_query_rerank_switch_is_for_eval(fakes: dict[str, Any]) -> None:
+    # The reranker is in the image but switched off, as deployed; service rag-eval has "eval".
+    settings = make_settings(
+        reranker_dir="/models/fake",
+        rag_service_tokens={**TOKENS, "rag-eval": EVAL_TOKEN},
+        rag_access_policy={**POLICY, "rag-eval": {"read": ["*"], "eval": True}},
+    )
+    gate = RerankGate(settings, factory=lambda d, t: LengthModel())
+    evaluator = auth(EVAL_TOKEN, "rag-eval")
+    with build_client(settings, fakes, reranker=gate) as client:
+        ingest(client, "cms_content", "short", "Kubernetes pods.")
+        ingest(client, "cms_content", "long", "Kubernetes pods restart when probes fail. " * 4)
+
+        def query(headers: dict[str, str], **extra: Any) -> Any:
+            body = {"collection": "cms_content", "query": "kubernetes pods", "top_k": 2}
+            body |= {"include_answer": False, **extra}
+            return client.post("/query", headers=headers, json=body)
+
+        plain = query(svc("moks-cms"))
+        assert plain.status_code == 200
+        body = plain.json()
+        assert body["reranker"] == "off" and body["rerank_candidates"] == 0
+        assert set(body["timings_ms"]) == {"embed_query", "search"}  # no rerank: it did not run
+
+        # Skipping it is allowed to any reader; forcing it on or choosing candidates is not.
+        assert query(svc("moks-cms"), rerank="off").json()["reranker"] == "off"
+        assert query(svc("moks-cms"), rerank="on").status_code == 403
+        denied = query(svc("moks-cms"), rerank_candidates=5)
+        assert denied.status_code == 403 and '"eval"' in denied.json()["detail"]
+
+        forced = query(evaluator, rerank="on", rerank_candidates=5)
+        assert forced.status_code == 200, forced.text
+        body = forced.json()
+        assert body["reranker"] == "applied" and body["rerank_candidates"] == 2  # all there were
+        assert body["sources"][0]["doc_id"] == "long" and body["sources"][0]["rerank_score"]
+        assert set(body["timings_ms"]) == {"embed_query", "search", "rerank"}
+        assert all(v >= 0 for v in body["timings_ms"].values())
+        # Admin implies eval.
+        assert query(svc("rag-admin"), rerank="on").json()["reranker"] == "applied"
+        # Chat is unchanged: the deployment's switch decides (off).
+        assert query(evaluator).json()["reranker"] == "off"
+
+        status_resp = client.get("/admin/reranker", headers=evaluator)
+        assert status_resp.status_code == 200
+        status_body = status_resp.json()
+        assert status_body["reranker"]["enabled"] is False
+        assert status_body["reranker"]["available"] and status_body["reranker"]["loaded"]
+        assert status_body["reranker"]["model"] == "onnx:fake"
+        assert {"arch", "node_cpus", "cpu_limit", "int8_cpu_features"} <= set(status_body["host"])
+        assert client.get("/admin/reranker", headers=svc("moks-cms")).status_code == 403
 
 
 def test_query_rejects_unknown_model(client: TestClient) -> None:

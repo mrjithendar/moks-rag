@@ -56,6 +56,7 @@ from rag_api.models import (
     ModelListResponse,
     QueryRequest,
     QueryResponse,
+    RerankerStatusResponse,
     RetrievedChunk,
 )
 from rag_api.prompts import (
@@ -65,7 +66,7 @@ from rag_api.prompts import (
     is_open_webui_task,
     system_prompt,
 )
-from rag_api.rerank import RerankGate
+from rag_api.rerank import Reranked, RerankGate, host_info
 from rag_api.store import HIDDEN_KEYS, QdrantStore
 
 logger = logging.getLogger("rag_api.main")
@@ -255,26 +256,37 @@ def create_app(
         filters: dict[str, Any] | None,
         min_dense_score: float | None,
         endpoint: str,
-    ) -> tuple[list[RetrievedChunk], str]:
+        rerank: bool | None = None,
+        rerank_candidates: int | None = None,
+    ) -> tuple[list[RetrievedChunk], Reranked, dict[str, float]]:
+        """Embed, hybrid search, rerank. `rerank` forces the reranker on/off for this search (None =
+        the deployment's switch). Also returns each step's server-side time in milliseconds."""
         _check_filters(filters)
         state = request.app.state
+        timings: dict[str, float] = {}
+        started = time.perf_counter()
         dense, sparse = await state.embeddings.embed_query(query)
+        timings["embed_query"] = round((time.perf_counter() - started) * 1000, 2)
         gate: RerankGate = state.reranker
+        started = time.perf_counter()
         candidates = await state.qdrant.hybrid_search(
             collection=collection,
             dense_vector=dense,
             sparse_vector=sparse,
-            top_k=gate.candidates(top_k),
+            top_k=gate.candidates(top_k, force=rerank, candidates=rerank_candidates),
             filters=filters,
             min_dense_score=min_dense_score,
         )
-        chunks, outcome = await gate.rerank(query, candidates, top_k)
+        timings["search"] = round((time.perf_counter() - started) * 1000, 2)
+        reranked = await gate.rerank(query, candidates, top_k, force=rerank)
+        if reranked.seconds is not None:
+            timings["rerank"] = round(reranked.seconds * 1000, 2)
         metrics.RETRIEVALS.labels(
             service=principal.metrics_service, collection=collection, endpoint=endpoint
         ).inc()
-        if not chunks:
+        if not reranked.chunks:
             metrics.ZERO_HITS.labels(service=principal.metrics_service, collection=collection).inc()
-        return chunks, outcome
+        return reranked.chunks, reranked, timings
 
     async def complete(
         request: Request,
@@ -622,7 +634,14 @@ def create_app(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"model must be one of {sorted(cfg.allowed_llm_models())}",
             )
-        sources, reranker_outcome = await retrieve(
+        # Skipping the reranker only saves work; forcing it on, or reading more candidates, spends
+        # CPU the deployment did not switch on: that is for the evaluation job.
+        if payload.rerank == "on":
+            principal.require_evaluate('force the reranker on ("rerank": "on")')
+        if payload.rerank_candidates is not None:
+            principal.require_evaluate("set rerank_candidates")
+        force = {"on": True, "off": False}.get(payload.rerank)
+        sources, reranked, timings = await retrieve(
             request,
             principal,
             collection=payload.collection,
@@ -631,6 +650,8 @@ def create_app(
             filters=payload.filters,
             min_dense_score=payload.min_dense_score,
             endpoint="query",
+            rerank=force,
+            rerank_candidates=payload.rerank_candidates,
         )
 
         llm_model = payload.model or cfg.default_llm_model
@@ -662,7 +683,10 @@ def create_app(
             model=llm_model,
             hits=len(sources),
             include_answer=payload.include_answer,
-            reranker=reranker_outcome,
+            reranker=reranked.outcome,
+            rerank=payload.rerank,
+            rerank_candidates=reranked.candidates,
+            timings_ms=timings,
         )
         return QueryResponse(
             query=payload.query,
@@ -671,7 +695,9 @@ def create_app(
             answer=answer,
             sources=sources,
             service=principal.service_name,
-            reranker=reranker_outcome,
+            reranker=reranked.outcome,
+            rerank_candidates=reranked.candidates,
+            timings_ms=timings,
         )
 
     # --- OpenAI-compatible endpoints for Open WebUI ---
@@ -778,7 +804,7 @@ def create_app(
                 if payload.min_dense_score is not None
                 else cfg.default_min_dense_score
             )
-            sources, reranker_outcome = await retrieve(
+            sources, reranked, _timings = await retrieve(
                 request,
                 principal,
                 collection=collection,
@@ -803,7 +829,7 @@ def create_app(
                 llm_model=llm_model,
                 hits=len(sources),
                 condensed=search_query != latest,
-                reranker=reranker_outcome,
+                reranker=reranked.outcome,
             )
 
         if payload.stream:
@@ -913,6 +939,16 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
         log_event("collection_promoted", request_id=principal.request_id, collection=logical)
         return {"collection": logical, "serving": state.serving, "mode": state.mode}
+
+    # --- Admin: the reranker (rerank.py, README "Retrieval evaluation") ---
+
+    @app.get("/admin/reranker", response_model=RerankerStatusResponse, tags=["admin"])
+    async def reranker_status(
+        request: Request, principal: Principal = AuthDep
+    ) -> RerankerStatusResponse:
+        principal.require_evaluate("read the reranker's status")
+        gate: RerankGate = request.app.state.reranker
+        return RerankerStatusResponse(reranker=gate.status(), host=host_info())
 
     @app.delete("/admin/physical/{physical}", tags=["admin"])
     async def drop_physical(

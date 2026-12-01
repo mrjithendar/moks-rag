@@ -100,6 +100,23 @@ class QueryRequest(BaseModel):
     )
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     max_tokens: int = Field(default=1024, ge=1, le=8192)
+    rerank: Literal["default", "on", "off"] = Field(
+        default="default",
+        description=(
+            "default = the deployment's switch (RERANKER_ENABLED). off skips the reranker for this "
+            "search (any reader). on reranks it even while the switch is off: only services with "
+            '"eval" in their access rule (the evaluation job), since it spends CPU.'
+        ),
+    )
+    rerank_candidates: int | None = Field(
+        default=None,
+        ge=1,
+        le=200,
+        description=(
+            "Fused results the reranker reads for this search, instead of RERANKER_CANDIDATES "
+            '(needs "eval")'
+        ),
+    )
 
 
 class RetrievedChunk(BaseModel):
@@ -131,6 +148,16 @@ class QueryResponse(BaseModel):
     service: str
     reranker: str = Field(
         default="off", description="applied, off, unavailable, busy, timeout or error"
+    )
+    rerank_candidates: int = Field(
+        default=0, description="Fused results the reranker read (0 when it did not run)"
+    )
+    timings_ms: dict[str, float] = Field(
+        default_factory=dict,
+        description=(
+            "Server-side time per retrieval step: embed_query, search, and rerank when the model "
+            "ran (how long the search waited for it; loading the model is not counted)"
+        ),
     )
 
 
@@ -225,3 +252,15 @@ class CollectionsStatusResponse(BaseModel):
     index_version: str
     collections: list[CollectionStatus]
     physical_collections: list[str]
+
+
+class RerankerStatusResponse(BaseModel):
+    reranker: dict[str, Any] = Field(
+        description="The switch, the model (loaded or not, load error) and its configured limits"
+    )
+    host: dict[str, Any] = Field(
+        description=(
+            "Where rag-api runs: CPU architecture, int8 CPU features, the container's CPU limit "
+            "and the node's CPUs (read from the kernel, nothing measured)"
+        )
+    )
