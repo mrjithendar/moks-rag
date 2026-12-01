@@ -31,7 +31,8 @@ RUN mkdir -p /models/ms-marco-MiniLM-L6-v2 \
  && echo "${RERANKER_TOKENIZER_SHA256}  /models/ms-marco-MiniLM-L6-v2/tokenizer.json" | sha256sum -c -
 
 # The rag-ml image's extra wheels (scikit-learn, LightGBM; requirements-ml.txt), constrained to rag-api's own pins
-# (numpy). A stage of its own: only the ml target below builds it, so rag-api's build never waits for it.
+# (numpy). A stage of its own: only the ml target below builds it, so rag-api's build never waits for it. pip refuses
+# extras in a constraints file (uvicorn[standard], psycopg[binary]), so they are stripped from the copy it reads.
 FROM python:3.12-slim AS ml-builder
 
 ENV PIP_NO_CACHE_DIR=1
@@ -40,7 +41,8 @@ WORKDIR /build
 
 COPY requirements.txt requirements-ml.txt ./
 RUN pip install --upgrade pip && \
-    pip wheel --wheel-dir /ml-wheels -r requirements-ml.txt -c requirements.txt
+    sed 's/\[[^]]*\]//' requirements.txt > constraints.txt && \
+    pip wheel --wheel-dir /ml-wheels -r requirements-ml.txt -c constraints.txt
 
 # What both images share: rag-api's dependencies, the reranker model, the code.
 FROM python:3.12-slim AS base
