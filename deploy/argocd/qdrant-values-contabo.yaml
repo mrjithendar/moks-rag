@@ -1,0 +1,5 @@
+# Contabo k3s only, on top of qdrant-values.yaml (deploy/argocd/qdrant-app.yaml lists both; the later file wins): the
+# collections on local-path, Contabo's only StorageClass (no hcloud-volumes there). mk4's own Application keeps
+# qdrant-values.yaml alone. A StatefulSet's volumeClaimTemplates cannot change, so this is for a new StatefulSet only.
+persistence:
+  storageClassName: local-path

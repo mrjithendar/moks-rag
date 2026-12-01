@@ -16,6 +16,8 @@ spec:
         releaseName: qdrant
         valueFiles:
           - $values/deploy/argocd/qdrant-values.yaml
+          # Contabo's StorageClass (local-path) instead of Hetzner's hcloud-volumes.
+          - $values/deploy/argocd/qdrant-values-contabo.yaml
     - repoURL: https://github.com/mrjithendar/moks-rag.git
       targetRevision: main
       ref: values
