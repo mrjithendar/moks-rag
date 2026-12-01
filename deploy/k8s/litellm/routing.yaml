@@ -1,0 +1,90 @@
+# Delegate VirtualService for https://jithendar.com/llm -> litellm:4000: the Admin UI (/llm/ui/), Swagger (/llm/docs,
+# /llm/openapi.json) and the OpenAI-compatible API (/llm/v1/models, /llm/v1/chat/completions, ...). Owned via
+# delegation from `istio-ingress/jithendar-com`. Every API call needs a LiteLLM key (a virtual key, or the UI's session
+# after sign-in); without one only the health checks, the UI's files and its sign-in page answer.
+#
+# No rewrite: LiteLLM runs with SERVER_ROOT_PATH=/llm, so the links it writes (UI files and API base, Swagger's
+# "servers", redirects) all carry /llm, and it strips the prefix itself before routing.
+#
+# Only exact /llm and the prefix /llm/ match: the edge's delegation is a bare prefix (/llm), so /llms.txt (the site's)
+# reaches this VirtualService too, matches nothing here and falls through to the site, as /ragxyz does for rag-api.
+#
+# Cloudflare caches by URL alone and ignores the Authorization header, so an answer to one key (/llm/v1/models,
+# /llm/key/info, a completion) kept there would be served to anyone asking for that URL. `no-store` goes on everything
+# except the UI's scripts, styles and fonts under /llm/_next/static/, whose file names carry a hash of their content.
+# `no-transform` everywhere keeps Cloudflare from rewriting the UI's page or scripts. No timeout: streamed completions
+# last as long as the model writes.
+#
+# /llm, /llm/ and /llm/ui go to the UI here: LiteLLM itself answers /llm/ with its status and would send /llm/ui on to
+# /llm/ui/ through a redirect of its own.
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: litellm
+  namespace: rag
+  labels:
+    app: litellm
+    app.kubernetes.io/part-of: rag
+spec:
+  http:
+    - name: litellm-ui-redirect
+      match:
+        - uri:
+            exact: /llm
+        - uri:
+            exact: /llm/
+        - uri:
+            exact: /llm/ui
+      redirect:
+        uri: /llm/ui/
+        redirectCode: 308
+    - name: litellm-ui-assets
+      match:
+        - uri:
+            prefix: /llm/_next/static/
+      headers:
+        response:
+          add:
+            cache-control: no-transform
+      route:
+        - destination:
+            host: litellm.rag.svc.cluster.local
+            port:
+              number: 4000
+    - name: litellm-prefix
+      match:
+        - uri:
+            prefix: /llm/
+      headers:
+        response:
+          set:
+            cache-control: no-store, no-transform
+      route:
+        - destination:
+            host: litellm.rag.svc.cluster.local
+            port:
+              number: 4000
+---
+# Allow the Istio ingress gateway (https://jithendar.com/llm, VirtualService litellm) and namespace jithendar (moks-cms,
+# in-cluster at http://litellm.rag.svc.cluster.local:4000, once it calls LiteLLM) to reach LiteLLM. LiteLLM's keys still
+# decide what each request may do. Namespace rag is admitted by rag-internal-services.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: litellm-callers
+  namespace: rag
+  labels:
+    app: litellm
+    app.kubernetes.io/part-of: rag
+spec:
+  selector:
+    matchLabels:
+      app: litellm
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            namespaces: ["istio-ingress", "jithendar"]
+      to:
+        - operation:
+            ports: ["4000"]

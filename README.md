@@ -52,23 +52,28 @@ moks-rag/
 │   ├── pyproject.toml
 │   └── requirements.txt
 ├── deploy/
-│   ├── k8s/                             # Kustomize stack deployed by ArgoCD (moks-rag-stack)
-│   │   ├── kustomization.yaml
-│   │   ├── namespace.yaml
-│   │   ├── bge-m3.yaml
-│   │   ├── docling-serve.yaml
-│   │   ├── litellm.yaml         # LiteLLM (no config models: every model is added in the UI)
-│   │   ├── rag-api.yaml
-│   │   ├── open-webui.yaml
-│   │   ├── istio-routing.yaml
-│   │   ├── repo-index.yaml      # what to index from GitHub + the nightly CronJob
+│   ├── k8s/                             # one Kustomize folder per component, each its own Argo CD Application
+│   │   ├── kustomization.yaml   # all folders in one render: what mk4's moks-rag-stack syncs
+│   │   ├── namespace/           # the rag namespace + namespace-wide mesh policies (mesh.yaml)
+│   │   ├── bge-m3/
+│   │   ├── docling-serve/       # docling-serve.yaml + routing.yaml (/docling)
+│   │   ├── litellm/             # LiteLLM (no config models: every model is added in the UI) + routing.yaml (/llm)
+│   │   ├── rag-api/             # rag-api.yaml + routing.yaml (/rag)
+│   │   ├── rag-api-image/       # the rag-api image tag (Kustomize Component), bumped by CI, used by rag-api and repo-index
+│   │   ├── open-webui/          # open-webui.yaml + routing.yaml (/chat)
+│   │   ├── qdrant/              # Qdrant's routing.yaml (/qdrant); Qdrant itself is the Helm chart in moks-rag-qdrant
+│   │   ├── repo-index/          # what to index from GitHub + the nightly CronJob
 │   │   ├── rag-secrets.sealed-secret.yaml.template
 │   │   └── rag-secrets.external-secret.yaml.template
-│   ├── k8s-contabo/                     # deploy/k8s with Contabo's StorageClass (local-path); what moks-rag-stack syncs
-│   └── argocd/                          # ArgoCD AppProject + Applications + Qdrant Helm values
+│   ├── k8s-contabo/
+│   │   ├── bge-m3/                      # deploy/k8s/bge-m3 with Contabo's StorageClass (local-path)
+│   │   └── kustomization.yaml           # retired with moks-rag-stack on Contabo; delete once that run is done
+│   └── argocd/                          # ArgoCD AppProject + one Application per component + Qdrant Helm values
 │       ├── ci-rbac.yaml
 │       ├── project.yaml
-│       ├── rag-stack-app.yaml
+│       ├── check_apps.py                # CI: every object of deploy/k8s in exactly one Application
+│       ├── namespace-app.yaml, bge-m3-app.yaml, docling-serve-app.yaml, litellm-app.yaml,
+│       │   rag-api-app.yaml, repo-index-app.yaml, open-webui-app.yaml
 │       ├── qdrant-app.yaml
 │       ├── qdrant-values.yaml
 │       └── qdrant-values-contabo.yaml  # local-path instead of hcloud-volumes
@@ -96,7 +101,7 @@ Never commit plaintext secrets. Choose **one** option below:
 **Option A — Out-of-band `kubectl` Secret (fastest bootstrap):**
 
 ```bash
-kubectl apply -f deploy/k8s/namespace.yaml
+kubectl apply -f deploy/k8s/namespace/namespace.yaml
 
 export ANTHROPIC_API_KEY="sk-ant-..."
 export QDRANT_API_KEY="$(openssl rand -hex 32)"
@@ -125,7 +130,7 @@ Two optional keys are added later by `scripts/issue-service-token.sh` (see [Acce
 
 **Option B — GitOps with SealedSecrets / External Secrets Operator:**
 
-- Use `deploy/k8s/rag-secrets.sealed-secret.yaml.template` with `kubeseal`, or `deploy/k8s/rag-secrets.external-secret.yaml.template` with Vault ESO, then add the generated file to `deploy/k8s/kustomization.yaml`.
+- Use `deploy/k8s/rag-secrets.sealed-secret.yaml.template` with `kubeseal`, or `deploy/k8s/rag-secrets.external-secret.yaml.template` with Vault ESO, then put the generated file in `deploy/k8s/namespace/` and list it in `deploy/k8s/namespace/kustomization.yaml`.
 
 ### 2. Wire `jithendar.com/rag` and `jithendar.com/chat` in the Edge Gateway
 
@@ -143,7 +148,7 @@ basicAuth:
   - {name: docling, prefix: /docling, from: rag/docling-ui-auth} # <-- add
 ```
 
-> **Open WebUI under `/chat`:** its prebuilt SvelteKit frontend assumes `/`. `deploy/k8s/open-webui.yaml`'s `patch_subpath.py` rewrites it at start-up and then verifies the result: if a new Open WebUI build no longer matches, the container refuses to start (visible in Argo CD) instead of serving a `/chat` that loads nothing. The image is pinned by digest for that reason.
+> **Open WebUI under `/chat`:** its prebuilt SvelteKit frontend assumes `/`. `deploy/k8s/open-webui/open-webui.yaml`'s `patch_subpath.py` rewrites it at start-up and then verifies the result: if a new Open WebUI build no longer matches, the container refuses to start (visible in Argo CD) instead of serving a `/chat` that loads nothing. The image is pinned by digest for that reason.
 
 ### 3. Apply ArgoCD `AppProject` and `Application`s (Manual or via GitHub Actions)
 
@@ -157,24 +162,42 @@ access** (`contabo-k3s/ci-access.yml` there) applies `ci-rbac.yaml` and writes t
 `CONTABO_K3S_SSH_HOST`, `CONTABO_K3S_CA_DATA` and `CONTABO_K3S_ARGOCD_TOKEN` here. Run it again after the cluster's
 control plane is rebuilt.
 
-Pushing changes under `deploy/argocd/**` to `main` (or triggering `Deploy ArgoCD Applications` via `workflow_dispatch`) validates and applies `project.yaml`, `qdrant-app.yaml`, and `rag-stack-app.yaml`, refreshes ArgoCD, and checks `Synced`/`Healthy` status.
+Pushing changes under `deploy/argocd/**` to `main` (or triggering `Deploy ArgoCD Applications` via `workflow_dispatch`) validates and applies `project.yaml` and every `deploy/argocd/*-app.yaml`, refreshes ArgoCD, and checks `Synced`/`Healthy` status.
+
+Each component is its own Application: `moks-rag-namespace` (the namespace and its mesh policies), `moks-rag-bge-m3`,
+`moks-rag-docling-serve`, `moks-rag-litellm`, `moks-rag-api`, `moks-rag-repo-index`, `moks-rag-open-webui` and
+`moks-rag-qdrant` (the Helm chart plus `deploy/k8s/qdrant`, its route). They replaced the single `moks-rag-stack`: the
+workflow deletes that one first, after removing its finalizer, so nothing it ran is deleted and the new Applications
+adopt the running objects. The delete needs the rule in `ci-rbac.yaml` that allows deleting `moks-rag-stack` (and no
+other Application): run **Contabo k3s CI access** once after this change reaches `main`, then this workflow. mk4 keeps its
+own `moks-rag-stack`, which syncs `deploy/k8s` (all folders in one render); `deploy/argocd/check_apps.py` fails CI when
+that render and the Applications' renders hold different objects.
+
+Deleting a component's Application deletes what it runs, except the `rag` Namespace and Open WebUI's claim
+`open-webui-data`, which carry `argocd.argoproj.io/sync-options: Delete=false`.
 
 **Option B — Manual `kubectl apply`:**
 
 ```bash
 kubectl apply -f deploy/argocd/project.yaml
-kubectl apply -f deploy/argocd/qdrant-app.yaml
-kubectl apply -f deploy/argocd/rag-stack-app.yaml
+for f in deploy/argocd/*-app.yaml; do kubectl apply -f "$f"; done
 ```
 
-Watch both ArgoCD Applications sync and all pods become `Ready`:
+On a cluster that still has `moks-rag-stack`, retire it first, without deleting what it runs:
 
 ```bash
-kubectl -n argocd get applications moks-rag-qdrant moks-rag-stack
+kubectl -n argocd patch application moks-rag-stack --type merge -p '{"metadata":{"finalizers":null}}'
+kubectl -n argocd delete application moks-rag-stack
+```
+
+Watch the ArgoCD Applications sync and all pods become `Ready`:
+
+```bash
+kubectl -n argocd get applications | grep -E '^(NAME|moks-rag-)'
 kubectl -n rag get pods,svc,pvc -w
 ```
 
-*(First boot note: `bge-m3`'s `fetch-model` initContainer downloads the 1.16 GB `bge-m3:567m` weights once onto its `10Gi` PVC (`local-path` on Contabo through `deploy/k8s-contabo`, `hcloud-volumes` on mk4) and verifies the pinned SHA-256 digest.)*
+*(First boot note: `bge-m3`'s `fetch-model` initContainer downloads the 1.16 GB `bge-m3:567m` weights once onto its `10Gi` PVC (`local-path` on Contabo through `deploy/k8s-contabo/bge-m3`, `hcloud-volumes` on mk4) and verifies the pinned SHA-256 digest.)*
 
 ### 4. Migrate `bge-m3` from `embeddings` Namespace & Clean Up
 
@@ -278,7 +301,7 @@ kubectl -n rag get secret rag-secrets -o jsonpath='{.data.QDRANT_READ_ONLY_API_K
 
 Paste it in the UI (key icon, top right). The full `QDRANT_API_KEY` works too, but then the UI can delete collections.
 
-How `/qdrant` works: the `qdrant` VirtualService in `deploy/k8s/istio-routing.yaml` strips the prefix and sets `Cache-Control: no-store` on everything except the UI's hashed files, so Cloudflare never keeps an API answer; the `qdrant-ingress` AuthorizationPolicy lets the gateway reach port 6333 only. This Qdrant build's UI loads its files from `/dashboard/...` and its API client ignores the path of its URL, so start-up copies the UI and patches it for `/qdrant` (`args` in `deploy/argocd/qdrant-values.yaml`). After a chart upgrade, check Qdrant's log for `dashboard-ui: Web UI patched for /qdrant/dashboard`; a `WARNING` there means only the UI under `/qdrant` broke, and the patch needs updating.
+How `/qdrant` works: the `qdrant` VirtualService in `deploy/k8s/qdrant/routing.yaml` strips the prefix and sets `Cache-Control: no-store` on everything except the UI's hashed files, so Cloudflare never keeps an API answer; the `qdrant-ingress` AuthorizationPolicy lets the gateway reach port 6333 only. This Qdrant build's UI loads its files from `/dashboard/...` and its API client ignores the path of its URL, so start-up copies the UI and patches it for `/qdrant` (`args` in `deploy/argocd/qdrant-values.yaml`). After a chart upgrade, check Qdrant's log for `dashboard-ui: Web UI patched for /qdrant/dashboard`; a `WARNING` there means only the UI under `/qdrant` broke, and the patch needs updating.
 
 ## Browsing docling-serve
 
@@ -299,7 +322,7 @@ To try extraction on files from the GitHub repositories, compare results and ind
 
 Mind what the UI can do: a conversion takes up to the pod's 2 CPUs and 4Gi, so a large PDF slows rag-api's file ingests while it runs; and **URL** sources are fetched from inside the cluster.
 
-How `/docling` works: the `docling-serve` VirtualService in `deploy/k8s/istio-routing.yaml` strips the prefix and sets `Cache-Control: no-store` on everything except the UI's hashed files, so Cloudflare never keeps a converted document; the `docling-serve-ingress` AuthorizationPolicy lets the gateway reach port 5001 only. The UI takes its API address from its own URL (everything before `/ui`), including the status WebSocket, so it needs no patch. `UVICORN_ROOT_PATH=/docling` only fixes the links FastAPI writes (the API docs, the `/ui` redirect); requests still arrive without the prefix, so rag-api's calls are unchanged. CORS is limited to `https://jithendar.com`.
+How `/docling` works: the `docling-serve` VirtualService in `deploy/k8s/docling-serve/routing.yaml` strips the prefix and sets `Cache-Control: no-store` on everything except the UI's hashed files, so Cloudflare never keeps a converted document; the `docling-serve-ingress` AuthorizationPolicy lets the gateway reach port 5001 only. The UI takes its API address from its own URL (everything before `/ui`), including the status WebSocket, so it needs no patch. `UVICORN_ROOT_PATH=/docling` only fixes the links FastAPI writes (the API docs, the `/ui` redirect); requests still arrive without the prefix, so rag-api's calls are unchanged. CORS is limited to `https://jithendar.com`.
 
 ---
 
@@ -349,7 +372,7 @@ The nightly run **keeps** a playground conversion while the file is unchanged on
 
 ### Limits, clean-up and operation
 
-Set these in `deploy/k8s/rag-api.yaml`; empty means no limit. The page states which are in force.
+Set these in `deploy/k8s/rag-api/rag-api.yaml`; empty means no limit. The page states which are in force.
 
 | Variable | Meaning |
 | --- | --- |
@@ -377,7 +400,7 @@ Every model is added by hand in the Admin UI (**Models + Endpoints → Add Model
 
 | Public model name | Caller | Set in |
 | --- | --- | --- |
-| `claude-sonnet-5-5`, `claude-haiku-5-5` | rag-api (`DEFAULT_LLM_MODEL` / `FAST_LLM_MODEL`) | `deploy/k8s/rag-api.yaml` |
+| `claude-sonnet-5-5`, `claude-haiku-5-5` | rag-api (`DEFAULT_LLM_MODEL` / `FAST_LLM_MODEL`) | `deploy/k8s/rag-api/rag-api.yaml` |
 | `cms-claude-sonnet-latest`, `ops-claude-haiku-latest` | jithendar.com (team `jithendar.com`, below) | moks-cms `LITELLM_MODEL` / `LITELLM_MODEL_FAST`, and the team's allowed models |
 | `moks-cms-quality` | jithendar.com: crews the site gives the Opus tier (`SEO_CREW_MODELS`), and every Opus id moks-cms had stored (its migration 0045) | jithendar.com `kubernetes/seo-agent-40-seo-agent.yaml` |
 | `moks-cms-visibility-claude`, `-chatgpt`, `-perplexity`, `-gemini` | jithendar.com's AI visibility, only for the assistants switched on: each must point at that assistant's model with web search | moks-cms Settings → AI & drafts → AI visibility |
@@ -526,9 +549,9 @@ The callers' model names stay `cms-claude-sonnet-latest` and `ops-claude-haiku-l
    ```
 7. Every later request uses the new model. Neither LiteLLM nor moks-cms restarts (`kubectl -n rag get pod -l app=litellm` shows the same pod and restart count).
 
-With more than one LiteLLM pod, the others pick the change up from PostgreSQL within 30 s. A sync of `moks-rag-stack` never undoes the switch: Git holds no models.
+With more than one LiteLLM pod, the others pick the change up from PostgreSQL within 30 s. A sync of `moks-rag-litellm` (on mk4, `moks-rag-stack`) never undoes the switch: Git holds no models.
 
-rag-api's `claude-sonnet-5-5` and `claude-haiku-5-5` switch the same way (with the master key in step 6). What still needs Git and a restart: `general_settings` / `litellm_settings` in `litellm_config.yaml`, and the environment (`SERVER_ROOT_PATH`, keys). For a `litellm_config.yaml` change, also change the pod annotation `rag.jithendar.com/litellm-config` in `deploy/k8s/litellm.yaml` in the same commit: Argo CD then rolls LiteLLM once by itself (a ConfigMap change alone restarts nothing). Before deleting a name in the UI, move its callers to another name.
+rag-api's `claude-sonnet-5-5` and `claude-haiku-5-5` switch the same way (with the master key in step 6). What still needs Git and a restart: `general_settings` / `litellm_settings` in `litellm_config.yaml`, and the environment (`SERVER_ROOT_PATH`, keys). For a `litellm_config.yaml` change, also change the pod annotation `rag.jithendar.com/litellm-config` in `deploy/k8s/litellm/litellm.yaml` in the same commit: Argo CD then rolls LiteLLM once by itself (a ConfigMap change alone restarts nothing). Before deleting a name in the UI, move its callers to another name.
 
 ### Redis (Valkey)
 
@@ -577,11 +600,11 @@ Until the UI moves to its own host name (e.g. `llm.jithendar.com`, the lasting f
 | A caller gets "Invalid model name" | the name it asks for is not in **Models + Endpoints** (table above): add it in the UI |
 | Log says `cross-pod coordination stays in-memory` | Valkey did not answer at start-up, or Secret `redis-litellm-credentials` is missing (`kubectl -n rag get secret redis-litellm-credentials`): fix that, then restart LiteLLM (see Memory above) |
 
-How `/llm` works: the `litellm` VirtualService in `deploy/k8s/istio-routing.yaml` keeps the prefix (LiteLLM runs with `SERVER_ROOT_PATH=/llm` and rewrites its UI files for it at start-up), redirects `/llm`, `/llm/` and `/llm/ui` to `/llm/ui/`, and sets `Cache-Control: no-store` on everything except the UI's hashed files under `/llm/_next/static/`. It matches only `/llm` and `/llm/...`, so the site keeps `/llms.txt`. `PROXY_BASE_URL=https://jithendar.com/llm` gives the UI its API base; `FORWARDED_ALLOW_IPS=127.0.0.6` (the sidecar) lets LiteLLM's own redirects say `https://`. The `litellm-callers` AuthorizationPolicy admits the gateway and namespace `jithendar` on port 4000. Two of the UI's requests leave `/llm` and get the site's 404 (`/get_favicon`, `/ui/litellm-runtime-config.json`); the UI does not need them.
+How `/llm` works: the `litellm` VirtualService in `deploy/k8s/litellm/routing.yaml` keeps the prefix (LiteLLM runs with `SERVER_ROOT_PATH=/llm` and rewrites its UI files for it at start-up), redirects `/llm`, `/llm/` and `/llm/ui` to `/llm/ui/`, and sets `Cache-Control: no-store` on everything except the UI's hashed files under `/llm/_next/static/`. It matches only `/llm` and `/llm/...`, so the site keeps `/llms.txt`. `PROXY_BASE_URL=https://jithendar.com/llm` gives the UI its API base; `FORWARDED_ALLOW_IPS=127.0.0.6` (the sidecar) lets LiteLLM's own redirects say `https://`. The `litellm-callers` AuthorizationPolicy admits the gateway and namespace `jithendar` on port 4000. Two of the UI's requests leave `/llm` and get the site's 404 (`/get_favicon`, `/ui/litellm-runtime-config.json`); the UI does not need them.
 
 ## Indexing the GitHub repositories
 
-The chat model **`mrjithendar-repos`** answers from the documentation of the GitHub repositories (collection `github_repos`). CronJob `repo-index` (`deploy/k8s/repo-index.yaml`) fills it every night at 02:00 UTC with `python -m rag_api.repo_index` from the rag-api image:
+The chat model **`mrjithendar-repos`** answers from the documentation of the GitHub repositories (collection `github_repos`). CronJob `repo-index` (`deploy/k8s/repo-index/repo-index.yaml`) fills it every night at 02:00 UTC with `python -m rag_api.repo_index` from the rag-api image:
 
 1. It lists every repository of `mrjithendar` that is not archived (one GitHub API call), so **a new repository is indexed by the next run without any change**.
 2. For each, it downloads the default branch as one tarball and takes the files that match `include` and no `exclude` glob in the config: Markdown, MDX, reStructuredText, text, PDF, DOCX and PPTX, without `jithendar.com/content/` (the blog posts: moks-cms indexes them into `cms_content`), test fixtures, diagram captions, `node_modules` and the like.
@@ -633,7 +656,7 @@ Errors name the dependency that failed: `503` unreachable, `504` too slow, `429`
 
 ## Access: per-service tokens
 
-Every caller can get its own token, limited by the access policy in `deploy/k8s/rag-api.yaml` (ConfigMap `rag-api-access`): `moks-cms` writes `cms_content`; `moks-seo-agent` writes `seo_intel` and reads `cms_content`; `moks-sre-agent` writes `sre_knowledge`; `repo-indexer` writes `github_repos`; `rag-playground` signs in to the Docling Playground and writes `github_repos`; `open-webui` reads everything; `rag-admin` may use `/admin/*`. With its own token, a caller's logs and metrics carry the token's service, whatever `X-Service-Name` says.
+Every caller can get its own token, limited by the access policy in `deploy/k8s/rag-api/rag-api.yaml` (ConfigMap `rag-api-access`): `moks-cms` writes `cms_content`; `moks-seo-agent` writes `seo_intel` and reads `cms_content`; `moks-sre-agent` writes `sre_knowledge`; `repo-indexer` writes `github_repos`; `rag-playground` signs in to the Docling Playground and writes `github_repos`; `open-webui` reads everything; `rag-admin` may use `/admin/*`. With its own token, a caller's logs and metrics carry the token's service, whatever `X-Service-Name` says.
 
 The 0.1.0 shared `RAG_BEARER_TOKEN` keeps full access while `RAG_SHARED_TOKEN_ENABLED` is `"true"`, so nothing breaks during the move. To move one caller (no code change in the caller: each one already reads its token from its own Secret):
 
@@ -646,7 +669,7 @@ scripts/issue-service-token.sh repo-indexer     # Secret rag/repo-indexer-rag (R
 scripts/issue-service-token.sh rag-playground   # Secret rag/rag-playground-token (key token), to sign in to the Docling Playground
 ```
 
-Then restart the caller it names and check rag-api's log lines show `"auth": "service-token"` for it. When no request uses `"auth": "shared-token"` any more, set `RAG_SHARED_TOKEN_ENABLED` to `"false"` in `deploy/k8s/rag-api.yaml`. Open WebUI keeps its connection key in its database once it was saved in Admin → Settings → Connections; then paste the new token there too.
+Then restart the caller it names and check rag-api's log lines show `"auth": "service-token"` for it. When no request uses `"auth": "shared-token"` any more, set `RAG_SHARED_TOKEN_ENABLED` to `"false"` in `deploy/k8s/rag-api/rag-api.yaml`. Open WebUI keeps its connection key in its database once it was saved in Admin → Settings → Connections; then paste the new token there too.
 
 ## Index versions
 
@@ -669,7 +692,7 @@ Ingests of one document (same collection and `doc_id`) take turns, in arrival or
 
 ## Limits and tuning
 
-All of these are empty in `deploy/k8s/rag-api.yaml`, which means **no limit**; set numbers there when you want one.
+All of these are empty in `deploy/k8s/rag-api/rag-api.yaml`, which means **no limit**; set numbers there when you want one.
 
 | Variable | What it bounds |
 | --- | --- |
@@ -746,4 +769,4 @@ The tests run a real `QdrantStore` on qdrant-client's in-memory mode (no server)
 Pushing changes under `app/**` to `main` triggers `.github/workflows/build-and-deploy.yaml`:
 1. Runs `ruff` and `pytest` on `app/`; on pull requests also builds the image for arm64 and amd64 (not pushed).
 2. Builds each architecture natively (`ubuntu-24.04-arm`, `ubuntu-24.04`), pushes `<sha>-arm64` and `<sha>-amd64`, then joins them into one multi-arch tag `ghcr.io/<owner>/moks-rag-api:<sha>` (and `:latest`) and checks it holds both.
-3. Updates `newTag` in `deploy/k8s/kustomization.yaml` and commits back to `main` (`[skip ci]`), triggering ArgoCD auto-sync.
+3. Updates `newTag` in `deploy/k8s/rag-api-image/kustomization.yaml` and commits back to `main` (`[skip ci]`), triggering ArgoCD auto-sync of `moks-rag-api` and `moks-rag-repo-index`.

@@ -1,0 +1,10 @@
+# Argo CD Application moks-rag-open-webui (deploy/argocd/open-webui-app.yaml): Open WebUI and its route
+# https://jithendar.com/chat.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: rag
+
+resources:
+  - open-webui.yaml
+  - routing.yaml

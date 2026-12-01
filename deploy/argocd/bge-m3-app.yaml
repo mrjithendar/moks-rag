@@ -1,0 +1,32 @@
+# bge-m3 (Ollama, the embeddings model), internal only. deploy/k8s/bge-m3 with Contabo's StorageClass
+# (deploy/k8s-contabo/bge-m3/kustomization.yaml says why).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: moks-rag-bge-m3
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: moks-rag
+  source:
+    repoURL: https://github.com/mrjithendar/moks-rag.git
+    targetRevision: main
+    path: deploy/k8s-contabo/bge-m3
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: rag
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - PruneLast=true
+      - ServerSideApply=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m

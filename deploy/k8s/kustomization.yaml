@@ -1,22 +1,20 @@
+# The whole stack in one render: what mk4's Argo CD Application moks-rag-stack syncs (path deploy/k8s; it was applied
+# there before deploy-argocd-apps.yaml moved to Contabo, and nothing here changes mk4's Applications). On Contabo every
+# folder is its own Application (deploy/argocd/*-app.yaml). Keep each folder listed here while mk4 runs: CI
+# (deploy/argocd/check_apps.py) fails when this render and the Applications' renders hold different objects.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
 namespace: rag
 
 resources:
-  - namespace.yaml
-  - bge-m3.yaml
-  - docling-serve.yaml
-  - litellm.yaml
-  - rag-api.yaml
-  - open-webui.yaml
-  - istio-routing.yaml
-  - repo-index.yaml
-  # Never commit plaintext secrets. After generating a SealedSecret or configuring
-  # External Secrets Operator from the *.template files in this directory, uncomment:
-  # - rag-secrets.sealed-secret.yaml
-
-images:
-  - name: ghcr.io/mrjithendar/moks-rag-api
-    newName: ghcr.io/mrjithendar/moks-rag-api
-    newTag: 1ad51e2b0f29a7b10f08b3f84132b8a0d60a339a
+  - namespace
+  - bge-m3
+  - docling-serve
+  - litellm
+  - rag-api
+  - open-webui
+  - qdrant
+  - repo-index
+  # Never commit plaintext secrets. After generating a SealedSecret or configuring External Secrets Operator from the
+  # *.template files in this directory, put the generated file in namespace/ and list it in namespace/kustomization.yaml.

@@ -1,0 +1,23 @@
+# What Argo CD Application moks-rag-bge-m3 (deploy/argocd/bge-m3-app.yaml) syncs on the Contabo k3s cluster:
+# deploy/k8s/bge-m3 with the one thing Contabo does not have, StorageClass hcloud-volumes (Hetzner's CSI driver).
+# Contabo's only StorageClass is local-path (node-local, installed by the platform's Terraform), which open-webui-data
+# already uses on both clusters.
+#
+# mk4 still runs deploy/k8s (its Application moks-rag-stack), so nothing here changes mk4: a bound claim's
+# storageClassName cannot be changed anyway. Once mk4 is gone, move this patch into deploy/k8s/bge-m3/bge-m3.yaml and
+# point the Application at deploy/k8s/bge-m3.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../k8s/bge-m3
+
+patches:
+  # bge-m3's model cache (the 1.16 GB weights, downloaded again by the fetch-model initContainer when empty).
+  - target:
+      kind: PersistentVolumeClaim
+      name: bge-m3-models
+    patch: |-
+      - op: replace
+        path: /spec/storageClassName
+        value: local-path

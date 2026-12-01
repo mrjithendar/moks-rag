@@ -1,0 +1,55 @@
+# Delegate VirtualService for https://jithendar.com/rag -> rag-api:8000
+# Owned via delegation from `istio-ingress/jithendar-com` (hence no hosts/gateways fields).
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: rag-api
+  namespace: rag
+  labels:
+    app: rag-api
+    app.kubernetes.io/part-of: rag
+spec:
+  http:
+    - name: rag-api-prefix
+      match:
+        - uri:
+            prefix: /rag/
+        - uri:
+            exact: /rag
+      rewrite:
+        uri: /
+      route:
+        - destination:
+            host: rag-api.rag.svc.cluster.local
+            port:
+              number: 8000
+---
+# Allow Istio ingress gateway and internal consumer namespaces (moks-sre, jithendar) to reach rag-api.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: rag-api-callers
+  namespace: rag
+  labels:
+    app: rag-api
+    app.kubernetes.io/part-of: rag
+spec:
+  selector:
+    matchLabels:
+      app: rag-api
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            namespaces: ["istio-ingress", "rag", "moks-sre", "jithendar"]
+      to:
+        - operation:
+            ports: ["8000"]
+    # Prometheus (job rag-api) scrapes /metrics on 9464 through the headless Service rag-api-metrics.
+    - from:
+        - source:
+            namespaces: ["monitoring"]
+      to:
+        - operation:
+            ports: ["9464"]
+            methods: ["GET"]

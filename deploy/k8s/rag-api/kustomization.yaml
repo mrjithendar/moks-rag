@@ -1,0 +1,13 @@
+# Argo CD Application moks-rag-api (deploy/argocd/rag-api-app.yaml): rag-api and its route https://jithendar.com/rag.
+# The image tag comes from ../rag-api-image, which CI bumps after each build.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: rag
+
+resources:
+  - rag-api.yaml
+  - routing.yaml
+
+components:
+  - ../rag-api-image

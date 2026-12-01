@@ -1,0 +1,53 @@
+# Delegate VirtualService for https://jithendar.com/chat -> open-webui:80
+# Owned via delegation from `istio-ingress/jithendar-com` (no hosts/gateways fields).
+# No timeout field so SSE chat streaming and WebSockets are not truncated.
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: open-webui
+  namespace: rag
+  labels:
+    app: open-webui
+    app.kubernetes.io/part-of: rag
+spec:
+  http:
+    - name: open-webui-exact
+      match:
+        - uri:
+            exact: /chat
+      redirect:
+        uri: /chat/
+        redirectCode: 308
+    - name: open-webui-prefix
+      match:
+        - uri:
+            prefix: /chat/
+      rewrite:
+        uri: /
+      route:
+        - destination:
+            host: open-webui.rag.svc.cluster.local
+            port:
+              number: 80
+---
+# Allow Istio ingress gateway to reach open-webui.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: open-webui-ingress
+  namespace: rag
+  labels:
+    app: open-webui
+    app.kubernetes.io/part-of: rag
+spec:
+  selector:
+    matchLabels:
+      app: open-webui
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            namespaces: ["istio-ingress"]
+      to:
+        - operation:
+            ports: ["8080"]

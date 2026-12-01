@@ -21,6 +21,10 @@ spec:
     - repoURL: https://github.com/mrjithendar/moks-rag.git
       targetRevision: main
       ref: values
+    # Its route https://jithendar.com/qdrant and the policy that lets the gateway reach it.
+    - repoURL: https://github.com/mrjithendar/moks-rag.git
+      targetRevision: main
+      path: deploy/k8s/qdrant
   destination:
     server: https://kubernetes.default.svc
     namespace: rag

@@ -153,7 +153,7 @@ spec:
                 secretKeyRef:
                   name: rag-secrets
                   key: LITELLM_UI_PASSWORD
-            # Served under https://jithendar.com/llm. The gateway keeps the prefix (istio-routing.yaml, VirtualService
+            # Served under https://jithendar.com/llm. The gateway keeps the prefix (routing.yaml, VirtualService
             # litellm); LiteLLM strips it before routing, so in-cluster callers keep using
             # http://litellm.rag.svc.cluster.local:4000/v1 without it.
             - name: SERVER_ROOT_PATH

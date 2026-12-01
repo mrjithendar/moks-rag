@@ -1,0 +1,32 @@
+# The rag namespace and the mesh policies that cover all of it. The Namespace carries Delete=false: deleting this
+# Application leaves the namespace, and everything in it, running.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: moks-rag-namespace
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: moks-rag
+  source:
+    repoURL: https://github.com/mrjithendar/moks-rag.git
+    targetRevision: main
+    path: deploy/k8s/namespace
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: rag
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - PruneLast=true
+      - ServerSideApply=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m

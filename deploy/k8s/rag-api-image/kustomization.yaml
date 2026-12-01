@@ -1,0 +1,9 @@
+# The rag-api image, used by rag-api (Deployment) and repo-index (CronJob): one tag for both. After each build CI
+# (.github/workflows/build-and-deploy.yaml, update-manifests) writes the new tag here and Argo CD rolls both out.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+images:
+  - name: ghcr.io/mrjithendar/moks-rag-api
+    newName: ghcr.io/mrjithendar/moks-rag-api
+    newTag: 1ad51e2b0f29a7b10f08b3f84132b8a0d60a339a

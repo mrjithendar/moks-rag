@@ -1,13 +1,16 @@
 name: Deploy ArgoCD Applications
 
-# validate → pull requests touching deploy/: the Argo CD files parse and the Kustomize stack (deploy/k8s) renders.
-# deploy   → pushes to main touching deploy/argocd/ (and manual runs on main): apply the AppProject and the two
-#            Applications to the Contabo k3s cluster with ServiceAccount argocd/github-rag-argocd-deployer
-#            (deploy/argocd/ci-rbac.yaml), through an SSH tunnel (.github/actions/contabo-k3s-api), then refresh them
-#            and report their status. Secrets CONTABO_K3S_SSH_KEY, CONTABO_K3S_SSH_HOST, CONTABO_K3S_CA_DATA and
-#            CONTABO_K3S_ARGOCD_TOKEN are written here by mrjithendar/k8s-deployments → Actions → Contabo k3s CI access
-#            (contabo-k3s/ci-access.yml there), which also applies ci-rbac.yaml.
-# deploy/k8s itself is never applied from here: Argo CD (moks-rag-stack) syncs it from main.
+# validate → pull requests touching deploy/: the Argo CD files parse, and deploy/argocd/check_apps.py checks that the
+#            Applications (one per component, deploy/argocd/*-app.yaml) hold every object of the whole stack
+#            (deploy/k8s, what mk4 runs) exactly once.
+# deploy   → pushes to main touching deploy/argocd/ (and manual runs on main): retire moks-rag-stack if it is still
+#            there, then apply the AppProject and every deploy/argocd/*-app.yaml to the Contabo k3s cluster with
+#            ServiceAccount argocd/github-rag-argocd-deployer (deploy/argocd/ci-rbac.yaml), through an SSH tunnel
+#            (.github/actions/contabo-k3s-api), then refresh them and report their status. Secrets CONTABO_K3S_SSH_KEY,
+#            CONTABO_K3S_SSH_HOST, CONTABO_K3S_CA_DATA and CONTABO_K3S_ARGOCD_TOKEN are written here by
+#            mrjithendar/k8s-deployments → Actions → Contabo k3s CI access (contabo-k3s/ci-access.yml there), which also
+#            applies ci-rbac.yaml.
+# deploy/k8s itself is never applied from here: Argo CD syncs each component's folder from main.
 
 on:
   push:
@@ -62,15 +65,14 @@ jobs:
               print(f"YAML OK ({len(docs)} docs): {p}")
           EOF
 
-      - name: Render Kustomize stack
-        run: |
-          set -euo pipefail
-          kubectl kustomize deploy/k8s > /dev/null
-          # What Contabo runs (moks-rag-stack): no Hetzner StorageClass may be left in it.
-          kubectl kustomize deploy/k8s-contabo > "$RUNNER_TEMP/contabo.yaml"
-          if grep -n 'hcloud-volumes' "$RUNNER_TEMP/contabo.yaml"; then
-            echo '::error::deploy/k8s-contabo still asks for hcloud-volumes, which the Contabo cluster does not have'; exit 1
-          fi
+      # Each object of the whole stack (deploy/k8s, mk4) in exactly one Application, the same apart from Contabo's
+      # StorageClass; no hcloud-volumes in what Contabo runs; no image left without a tag or digest.
+      - name: Check the Applications against the stack
+        run: python3 deploy/argocd/check_apps.py
+
+      # Until moks-rag-stack is deleted on Contabo it still syncs this path, so it must keep rendering.
+      - name: Render the retired moks-rag-stack path
+        run: kubectl kustomize deploy/k8s-contabo > /dev/null
 
   deploy:
     name: Apply ArgoCD Apps to Contabo k3s
@@ -99,6 +101,33 @@ jobs:
           token: ${{ secrets.CONTABO_K3S_ARGOCD_TOKEN }}
           namespace: argocd
 
+      # moks-rag-stack held every component until they got an Application each. It goes first, before any new
+      # Application exists, or the two would take the same objects from each other on every sync. Without its
+      # finalizer, deleting it deletes nothing it ran (Argo CD's non-cascading delete); the new Applications then adopt
+      # those objects as they are. The delete needs ci-rbac.yaml's delete rule: when the token lacks it, stop here,
+      # before anything has changed.
+      - name: Retire moks-rag-stack, keeping what it runs
+        env:
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          old=moks-rag-stack
+          if [[ -z "$(kubectl -n argocd get application "$old" --ignore-not-found -o name)" ]]; then
+            echo "$old: not on the cluster (already retired)."
+            exit 0
+          fi
+          if ! kubectl auth can-i delete "applications.argoproj.io/$old" -n argocd >/dev/null; then
+            echo "::error::This workflow's ServiceAccount may not delete Application $old yet. Run mrjithendar/k8s-deployments → Actions → \"Contabo k3s CI access\" (it applies deploy/argocd/ci-rbac.yaml from main), then re-run this workflow. Nothing was changed."
+            exit 1
+          fi
+          EXTRA_ARGS=()
+          if [[ "$DRY_RUN" == "true" ]]; then
+            EXTRA_ARGS+=(--dry-run=server)
+          fi
+          kubectl -n argocd patch application "$old" --type merge -p '{"metadata":{"finalizers":null}}' "${EXTRA_ARGS[@]}"
+          kubectl -n argocd delete application "$old" --wait=true --timeout=60s "${EXTRA_ARGS[@]}"
+          echo "$old deleted; what it ran is still running."
+
       - name: Apply ArgoCD AppProject and Applications
         env:
           DRY_RUN: ${{ inputs.dry_run || false }}
@@ -109,14 +138,19 @@ jobs:
             EXTRA_ARGS+=(--dry-run=server)
           fi
           kubectl apply "${EXTRA_ARGS[@]}" -f deploy/argocd/project.yaml
-          kubectl apply "${EXTRA_ARGS[@]}" -f deploy/argocd/qdrant-app.yaml
-          kubectl apply "${EXTRA_ARGS[@]}" -f deploy/argocd/rag-stack-app.yaml
+          for f in deploy/argocd/*-app.yaml; do
+            kubectl apply "${EXTRA_ARGS[@]}" -f "$f"
+          done
 
       - name: Trigger ArgoCD refresh and check status
         if: ${{ !inputs.dry_run }}
         run: |
           set -euo pipefail
-          apps=(moks-rag-qdrant moks-rag-stack)
+          # Every Application's name, from its file (metadata.name).
+          mapfile -t apps < <(for f in deploy/argocd/*-app.yaml; do
+            awk '/^metadata:/{m=1; next} m && /^  name:/{print $2; exit}' "$f"
+          done)
+          echo "Applications: ${apps[*]}"
           for app in "${apps[@]}"; do
             kubectl -n argocd annotate application "$app" argocd.argoproj.io/refresh=hard --overwrite
           done

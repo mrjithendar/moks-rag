@@ -1,0 +1,9 @@
+# Argo CD Application moks-rag-litellm (deploy/argocd/litellm-app.yaml): LiteLLM and its route https://jithendar.com/llm.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: rag
+
+resources:
+  - litellm.yaml
+  - routing.yaml

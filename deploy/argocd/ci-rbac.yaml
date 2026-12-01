@@ -33,6 +33,12 @@ rules:
   - apiGroups: ["argoproj.io"]
     resources: ["appprojects", "applications"]
     verbs: ["get", "list", "watch", "create", "update", "patch"]
+  # moks-rag-stack was split into one Application per component. deploy-argocd-apps.yaml deletes it once, after
+  # removing its finalizer so that what it ran keeps running. No other Application may be deleted.
+  - apiGroups: ["argoproj.io"]
+    resources: ["applications"]
+    resourceNames: ["moks-rag-stack"]
+    verbs: ["delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

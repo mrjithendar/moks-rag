@@ -1,0 +1,9 @@
+# Argo CD Application moks-rag-bge-m3 (deploy/argocd/bge-m3-app.yaml), through deploy/k8s-contabo/bge-m3 on Contabo
+# (local-path for the model cache). Internal only: no route.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: rag
+
+resources:
+  - bge-m3.yaml
