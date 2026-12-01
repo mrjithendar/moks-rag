@@ -68,17 +68,25 @@ class CrossEncoderReranker:
         self.inputs = {i.name for i in self.session.get_inputs()}
 
     def scores(self, query: str, passages: list[str]) -> list[float]:
+        """One ONNX run per passage, never a batch. A batch pads every passage to the longest (up to
+        MAX_TOKENS) and its activations grow with it: 20 passages in one run took this process from
+        ~127 MiB to ~760 MiB, one at a time to ~220 MiB, in the same time (measured 2026-12-01 on
+        an M-series Mac with the int8 model). With rag-api's 768Mi limit, one batch of 20 got the
+        pod OOM-killed; now its memory is bounded by a single passage, whatever the candidates."""
         import numpy as np
 
-        enc = self.tok.encode_batch([(query, p) for p in passages])
-        feed = {
-            "input_ids": np.array([e.ids for e in enc], dtype=np.int64),
-            "attention_mask": np.array([e.attention_mask for e in enc], dtype=np.int64),
-        }
-        if "token_type_ids" in self.inputs:
-            feed["token_type_ids"] = np.array([e.type_ids for e in enc], dtype=np.int64)
-        out = self.session.run(None, feed)[0]
-        return [float(x) for x in np.asarray(out).reshape(len(passages), -1)[:, 0]]
+        out: list[float] = []
+        for passage in passages:
+            e = self.tok.encode(query, passage)
+            feed = {
+                "input_ids": np.array([e.ids], dtype=np.int64),
+                "attention_mask": np.array([e.attention_mask], dtype=np.int64),
+            }
+            if "token_type_ids" in self.inputs:
+                feed["token_type_ids"] = np.array([e.type_ids], dtype=np.int64)
+            logits = np.asarray(self.session.run(None, feed)[0]).reshape(-1)
+            out.append(float(logits[0]))
+        return out
 
 
 @dataclass(frozen=True)

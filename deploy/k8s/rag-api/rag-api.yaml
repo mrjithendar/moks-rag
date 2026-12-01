@@ -244,7 +244,9 @@ spec:
             capabilities:
               drop: ["ALL"]
           # CPU limit 2 (was 1) for the reranker: it is measured at this limit (CronJob rag-eval). The request is
-          # unchanged, so scheduling is too. Loading the reranker takes memory too (not measured here yet).
+          # unchanged, so scheduling is too. Memory: rag-api runs at ~110-130 MiB (cAdvisor, 2026-12-01); the reranker
+          # adds ~90 MiB loaded and scores one passage per run (rerank.py), ~220-240 MiB in all for 20-40 candidates
+          # (measured locally). Scoring 20 in one batch needed ~760 MiB and got this pod OOM-killed on 2026-12-01.
           resources:
             requests:
               cpu: 150m

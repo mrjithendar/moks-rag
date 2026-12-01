@@ -301,6 +301,37 @@ def test_rerank_reference_matches_the_dockerfile() -> None:
         assert compare_case(case["fp32"], case["int8"])["ok"], case["query"]
 
 
+def test_cross_encoder_scores_one_passage_per_run() -> None:
+    """Never a batch: a batch pads every passage to the longest and its memory grows with the
+    candidates (one of 20 got rag-api OOM-killed at its 768Mi limit, 2026-12-01)."""
+    import numpy as np
+
+    from rag_api.rerank import CrossEncoderReranker
+
+    class Encoding:
+        def __init__(self, n: int) -> None:
+            self.ids = list(range(n))
+            self.attention_mask = [1] * n
+            self.type_ids = [0] * n
+
+    class Tokenizer:
+        def encode(self, query: str, passage: str) -> Encoding:
+            return Encoding(len(passage))  # unpadded: each run is as long as its passage
+
+    runs: list[dict[str, Any]] = []
+
+    class Session:
+        def run(self, _outputs: Any, feed: dict[str, Any]) -> list[Any]:
+            runs.append(feed)
+            return [np.asarray([[float(feed["input_ids"].shape[1])]])]
+
+    model = object.__new__(CrossEncoderReranker)
+    model.tok, model.session, model.inputs = Tokenizer(), Session(), {"input_ids", "token_type_ids"}
+    assert model.scores("q", ["aaa", "a", "aaaaa"]) == [3.0, 1.0, 5.0]
+    assert [r["input_ids"].shape for r in runs] == [(1, 3), (1, 1), (1, 5)]
+    assert all("token_type_ids" in r and "attention_mask" in r for r in runs)
+
+
 def test_rerank_check_criteria() -> None:
     fp32 = [6.0, 1.0, -8.0, -11.40, -11.45]
     assert compare_case(fp32, [6.2, 0.8, -8.1, -11.45, -11.40])["ok"]  # tail ties may swap

@@ -785,6 +785,10 @@ on-pass gets a verdict: **pass**, **fail**, or **inconclusive** when some search
 unavailable). It runs every Sunday at 05:17 UTC (also the `live` pass, stored in [ML data](docs/ML.md#data)) and whenever you
 start it.
 
+Forcing it on loads the model in rag-api (~90 MiB), and the reranker scores one candidate per ONNX run, so its memory
+does not grow with the candidates (~220-240 MiB for rag-api in all with 20-40 of them). A single batch of 20, as
+before 2026-12-01, needed ~760 MiB and got rag-api, limit 768Mi, OOM-killed during the first run.
+
 Once, before the first run:
 
 ```bash
