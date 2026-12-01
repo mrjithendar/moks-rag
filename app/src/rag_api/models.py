@@ -192,6 +192,29 @@ class FeedbackResponse(BaseModel):
     service: str
 
 
+class MlOverrideRequest(BaseModel):
+    """PUT /ml/models/{kind}: what a kind uses from now on, for one collection or all ("*")."""
+
+    override: Literal["auto", "rule", "model"] = Field(
+        description="auto = the activation rule; rule = never the model; model = its newest version"
+    )
+    collection: str = Field(default="*", description='A collection, or "*" for every collection')
+
+
+class MlModelsResponse(BaseModel):
+    models: list[dict[str, Any]] = Field(
+        description="Per kind and collection: the decision (model or rule, and why), the "
+        "override, the newest version and the history"
+    )
+    unknown_kinds: list[str] = Field(
+        default_factory=list, description="Kinds in the database this rag-api does not know"
+    )
+    database: bool
+    refreshed_at: str | None = None
+    error: str | None = None
+    stale_after_days: int
+
+
 # --- OpenAI-compatible schemas for Open WebUI ---
 
 

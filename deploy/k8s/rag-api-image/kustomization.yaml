@@ -1,5 +1,6 @@
-# The rag-api image, used by rag-api (Deployment) and repo-index (CronJob): one tag for both. After each build CI
-# (.github/workflows/build-and-deploy.yaml, update-manifests) writes the new tag here and Argo CD rolls both out.
+# The rag-api image, used by rag-api (Deployment) and the repo-index and rag-eval CronJobs, and the rag-ml image (CronJob
+# rag-ml, app/Dockerfile target ml), both built from one commit. After each build CI
+# (.github/workflows/build-and-deploy.yaml, update-manifests) writes the new tags here and Argo CD rolls them out.
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 
@@ -7,3 +8,8 @@ images:
   - name: ghcr.io/mrjithendar/moks-rag-api
     newName: ghcr.io/mrjithendar/moks-rag-api
     newTag: 0854278d00c333c82d6fd70cbf8ff846dcb9ed11
+  # The rag-ml image is the same package with the tag <sha>-ml (a new package would start private, and the cluster pulls
+  # without credentials). Its CronJob names the placeholder moks-rag-ml so that it gets this tag, not rag-api's.
+  - name: moks-rag-ml
+    newName: ghcr.io/mrjithendar/moks-rag-api
+    newTag: 0854278d00c333c82d6fd70cbf8ff846dcb9ed11-ml

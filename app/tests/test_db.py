@@ -309,6 +309,16 @@ def test_api_logs_searches_and_stores_feedback(pg_url: str, fakes: dict[str, Any
         assert judged.json()["service"] == "moks-cms"
         assert rows(pg_url, "select grade, source from rag_feedback") == [(2, "caller")]
 
+        # The model registry was read once the migrations had run (no failed first read).
+        registry = client.app.state.models
+        for _ in range(100):
+            if registry.refreshed_at is not None:
+                break
+            asyncio.run(asyncio.sleep(0.05))
+        assert registry.refreshed_at is not None and registry.error is None
+        view = client.get("/ml/models", headers={"Authorization": f"Bearer {TOKENS['rag-admin']}"})
+        assert view.status_code == 200 and view.json()["database"] is True
+
 
 async def test_eval_run_store_without_database_url_says_so(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -337,3 +347,140 @@ def test_collector_registration_is_scoped(monkeypatch: pytest.MonkeyPatch) -> No
         assert queried == []  # registering never queries the database (describe())
         assert REGISTRY.get_sample_value("rag_api_db_up") == 0
     assert REGISTRY.get_sample_value("rag_api_db_up") is None
+
+
+# --- models: register(), the registry on the real tables, the job (rag_api/ml) -------------------
+
+
+@pytest.fixture()
+def demo_kind(monkeypatch: pytest.MonkeyPatch) -> Any:
+    from rag_api.ml import kinds
+    from tests.test_ml import DEMO
+
+    monkeypatch.setitem(kinds.KINDS, "demo", DEMO)
+    return DEMO
+
+
+async def test_register_applies_the_activation_rule(pg_url: str, demo_kind: Any) -> None:
+    import numpy as np
+
+    from rag_api.ml.artifacts import pack
+    from rag_api.ml.train import register
+
+    blob = pack({"w": np.asarray([1.0, 2.0])})
+    common = {"n_samples": 40, "metrics": {"f1": 0.9}, "rule_metrics": {"f1": 0.8}}
+    async with await psycopg.AsyncConnection.connect(pg_url, autocommit=True) as conn:
+        await db.migrate(conn)
+
+        async def reg(**kw: Any) -> dict[str, Any]:
+            args = {**common, "artifact": blob, "eval_set": "cms_content", "beats": True, **kw}
+            return await register(conn, "demo", "cms_content", **args)
+
+        assert (await reg())["status"] == "activated"
+        lost = await reg(beats=False, notes="F1 0.78 vs rule 0.80")
+        assert lost == {
+            "kind": "demo",
+            "collection": "cms_content",
+            "version": "v2",
+            "active": False,
+            "status": "fallback_to_rule",  # v1 switched off at once
+        }
+        assert (await reg(eval_set=None))["status"] == "no_eval_set"
+        assert (await reg(artifact=None, beats=False, collecting_data=True))["status"] == (
+            "collecting_data"
+        )
+        assert (await reg(beats=False))["status"] == "rule_kept"
+        assert (await reg())["status"] == "activated"
+        with pytest.raises(ValueError, match="not trained for"):
+            await register(
+                conn, "demo", "github_repos", **common, beats=True, artifact=blob, eval_set="x"
+            )
+    found = rows(
+        pg_url,
+        "select version, active, status, artifact_sha256 is not null from rag_ml_models "
+        "order by id",
+    )
+    assert [r[:3] for r in found] == [
+        ("v1", False, "activated"),
+        ("v2", False, "fallback_to_rule"),
+        ("v3", False, "no_eval_set"),
+        ("v4", False, "collecting_data"),
+        ("v5", False, "rule_kept"),
+        ("v6", True, "activated"),
+    ]
+    assert found[3][3] is False  # collecting data: no artifact
+
+
+async def test_registry_reads_the_tables_and_overrides_live(
+    records: db.Records, pg_url: str, demo_kind: Any
+) -> None:
+    import numpy as np
+
+    from rag_api.ml.artifacts import pack
+    from rag_api.ml.registry import MlStore, ModelRegistry
+    from rag_api.ml.train import register
+
+    registry = ModelRegistry(MlStore(records.pool))
+    await registry.refresh()
+    assert registry.decide("demo", "cms_content").reason == "no version trained yet"
+    async with await psycopg.AsyncConnection.connect(pg_url, autocommit=True) as conn:
+        await register(
+            conn,
+            "demo",
+            "cms_content",
+            n_samples=10,
+            metrics={},
+            rule_metrics={},
+            beats=True,
+            artifact=pack({"w": np.asarray([2.0, 3.0])}),
+            eval_set="cms_content",
+        )
+    assert await registry.refresh() is True
+    decision = registry.decide("demo", "cms_content")
+    assert (decision.mode, decision.version, decision.model) == ("model", "v1", 5.0)
+    assert await registry.refresh() is False  # nothing changed: not read again
+
+    await registry.set_override("demo", "*", "rule", "rag-admin")
+    assert registry.decide("demo", "cms_content").reason == "forced to the rule"
+    assert rows(pg_url, "select kind, collection, mode, updated_by from rag_ml_overrides") == [
+        ("demo", "*", "rule", "rag-admin")
+    ]
+    await registry.set_override("demo", "*", "auto", "rag-admin")
+    assert registry.decide("demo", "cms_content").mode == "model"
+
+
+async def test_ml_job_runs_trainers_against_the_database(
+    pg_url: str, demo_kind: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+
+    from rag_api.ml import job
+    from rag_api.ml.artifacts import pack
+    from rag_api.ml.train import register
+
+    async def demo_trainer(ctx: job.JobContext) -> list[dict[str, Any]]:
+        assert ctx.rag is None  # no RAG_ML_TOKEN in this test
+        return [
+            await register(
+                ctx.conn,
+                "demo",
+                collection,
+                n_samples=5,
+                metrics={},
+                rule_metrics={},
+                beats=collection == "cms_content",
+                artifact=pack({"w": np.asarray([1.0, 1.0])}),
+                eval_set="cms_content" if collection == "cms_content" else None,
+            )
+            for collection in demo_kind.collections
+        ]
+
+    monkeypatch.setattr(job, "TRAINERS", {"demo": demo_trainer})
+    monkeypatch.delenv("RAG_ML_TOKEN", raising=False)
+    report = await job.run(None, pg_url)
+    assert report["migrations_applied"] == ["0001_ml_data"] and report["failed"] == []
+    assert job.summary(report) == ["demo cms_content: v1 activated", "demo seo_intel: v1 rule_kept"]
+    assert rows(pg_url, "select collection, active from rag_ml_models order by collection") == [
+        ("cms_content", True),
+        ("seo_intel", False),
+    ]

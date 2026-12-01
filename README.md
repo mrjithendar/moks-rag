@@ -51,12 +51,14 @@ moks-rag/
 │   │   ├── eval.py        # python -m rag_api.eval (CronJob rag-eval)
 │   │   ├── eval_sets/     # question sets shipped in the image (cms_content.yaml)
 │   │   ├── db.py          # database rag: migrations, query log, feedback, eval metrics (README "ML data")
-│   │   └── migrations/    # numbered SQL files, applied once each
+│   │   ├── migrations/    # numbered SQL files, applied once each
+│   │   └── ml/            # models (README "ML models"): registry (rag-api), train + job (python -m rag_api.ml)
 │   ├── scripts/           # rerank_reference.py (by hand, when the reranker model changes)
 │   ├── tests/             # unit and API tests; e2e/ (browser), frontend/ (node), integration/ (live docling)
-│   ├── Dockerfile
+│   ├── Dockerfile          # targets runtime (rag-api, the default) and ml (the rag-ml image)
 │   ├── pyproject.toml
-│   └── requirements.txt
+│   ├── requirements.txt
+│   └── requirements-ml.txt # the rag-ml image's extra: scikit-learn, LightGBM
 ├── deploy/
 │   ├── k8s/                             # one Kustomize folder per component, each its own Argo CD Application
 │   │   ├── kustomization.yaml   # all folders in one render: what mk4's moks-rag-stack syncs
@@ -70,6 +72,7 @@ moks-rag/
 │   │   ├── qdrant/              # Qdrant's routing.yaml (/qdrant); Qdrant itself is the Helm chart in moks-rag-qdrant
 │   │   ├── repo-index/          # what to index from GitHub + the nightly CronJob
 │   │   ├── rag-eval/            # the retrieval evaluation CronJob (weekly; also started by hand)
+│   │   ├── rag-ml/              # the training CronJob (rag-ml image, weekly)
 │   │   ├── rag-secrets.sealed-secret.yaml.template
 │   │   └── rag-secrets.external-secret.yaml.template
 │   ├── k8s-contabo/
@@ -80,7 +83,7 @@ moks-rag/
 │       ├── project.yaml
 │       ├── check_apps.py                # CI: every object of deploy/k8s in exactly one Application
 │       ├── namespace-app.yaml, bge-m3-app.yaml, docling-serve-app.yaml, litellm-app.yaml,
-│       │   rag-api-app.yaml, repo-index-app.yaml, rag-eval-app.yaml, open-webui-app.yaml
+│       │   rag-api-app.yaml, repo-index-app.yaml, rag-eval-app.yaml, rag-ml-app.yaml, open-webui-app.yaml
 │       ├── qdrant-app.yaml
 │       ├── qdrant-values.yaml
 │       └── qdrant-values-contabo.yaml  # local-path instead of hcloud-volumes
@@ -173,7 +176,8 @@ Pushing changes under `deploy/argocd/**` to `main` (or triggering `Deploy ArgoCD
 
 Each component is its own Application: `moks-rag-namespace` (the namespace and its mesh policies), `moks-rag-bge-m3`,
 `moks-rag-docling-serve`, `moks-rag-litellm`, `moks-rag-api`, `moks-rag-repo-index`, `moks-rag-eval` (the
-retrieval evaluation, [below](#retrieval-evaluation)), `moks-rag-open-webui` and `moks-rag-qdrant` (the Helm chart plus
+retrieval evaluation, [below](#retrieval-evaluation)), `moks-rag-ml` (the training job, [ML models](#ml-models)),
+`moks-rag-open-webui` and `moks-rag-qdrant` (the Helm chart plus
 `deploy/k8s/qdrant`, its route). They replaced the single `moks-rag-stack`: the
 workflow deletes that one first, after removing its finalizer, so nothing it ran is deleted and the new Applications
 adopt the running objects. The delete needs the rule in `ci-rbac.yaml` that allows deleting `moks-rag-stack` (and no
@@ -658,6 +662,7 @@ Each repository logs a `repo_index_repo` line (files, indexed, unchanged, reject
 | `GET /v1/models`, `POST /v1/chat/completions` | read on the model's collection | OpenAI-compatible, for Open WebUI. Follow-ups are rewritten into a standalone search query with `FAST_LLM_MODEL` (`CONDENSE_FOLLOWUPS`). Open WebUI's background tasks (title, tags, follow-ups: messages starting `### Task:`) skip retrieval and use `FAST_LLM_MODEL`. |
 | `GET /admin/collections`, `POST /admin/collections/{name}/rebuild`, `…/promote`, `DELETE /admin/physical/{name}` | admin | [Index versions](#index-versions). |
 | `POST /feedback` | read on `collection` | `{request_id, collection, doc_id, label: relevant\|partly_relevant\|not_relevant, chunk_id?, source?, note?}`: one judgement per search, document and `source` (sending it again replaces it). 503 without a database ([ML data](#ml-data)). |
+| `GET /ml/models`, `PUT /ml/models/{kind}` | `"ml"` or admin | The model registry: per kind and collection what searches use (model or rule, and why), the override and the versions; set an override `{override: auto\|rule\|model, collection: "*"\|<collection>}`, live ([ML models](#ml-models)). |
 | `GET /admin/reranker` | `"eval"` or admin | The reranker's switch, model (loaded, load error) and limits, and where rag-api runs: CPU architecture, int8 CPU features, container CPU limit, the node's CPUs ([Retrieval evaluation](#retrieval-evaluation)). |
 
 Prompts: the system prompt is fixed per model; retrieved chunks go in the user turn inside `<documents><document doc_id=… title=… section=… url=…>` (`url` when the document's metadata has an `https://` one) and the system prompt says they are data, not instructions (retrieved text can come from third-party pages, e.g. `seo_intel`).
@@ -666,7 +671,7 @@ Errors name the dependency that failed: `503` unreachable, `504` too slow, `429`
 
 ## Access: per-service tokens
 
-Every caller can get its own token, limited by the access policy in `deploy/k8s/rag-api/rag-api.yaml` (ConfigMap `rag-api-access`): `moks-cms` writes `cms_content`; `moks-seo-agent` writes `seo_intel` and reads `cms_content`; `moks-sre-agent` writes `sre_knowledge`; `repo-indexer` writes `github_repos`; `rag-playground` signs in to the Docling Playground and writes `github_repos`; `open-webui` reads everything; `rag-eval` (the evaluation job) reads everything and has `"eval"`: it may force the reranker on or off per search and read `GET /admin/reranker`; `rag-admin` may use `/admin/*` (admin implies `"eval"`). With its own token, a caller's logs and metrics carry the token's service, whatever `X-Service-Name` says.
+Every caller can get its own token, limited by the access policy in `deploy/k8s/rag-api/rag-api.yaml` (ConfigMap `rag-api-access`): `moks-cms` writes `cms_content`; `moks-seo-agent` writes `seo_intel` and reads `cms_content`; `moks-sre-agent` writes `sre_knowledge`; `repo-indexer` writes `github_repos`; `rag-playground` signs in to the Docling Playground and writes `github_repos`; `open-webui` reads everything; `rag-eval` (the evaluation job) reads everything and has `"eval"`: it may force the reranker on or off per search and read `GET /admin/reranker`; `rag-ml` (the training job) reads everything and has `"eval"`; `rag-admin` may use `/admin/*` (admin implies `"eval"` and `"ml"`). `"ml": true` lets a service read the model registry and set overrides without index admin (moks-cms's ML card, later). With its own token, a caller's logs and metrics carry the token's service, whatever `X-Service-Name` says.
 
 The 0.1.0 shared `RAG_BEARER_TOKEN` keeps full access while `RAG_SHARED_TOKEN_ENABLED` is `"true"`, so nothing breaks during the move. To move one caller (no code change in the caller: each one already reads its token from its own Secret):
 
@@ -678,6 +683,7 @@ scripts/issue-service-token.sh open-webui       # rag-secrets OPEN_WEBUI_RAG_TOK
 scripts/issue-service-token.sh repo-indexer     # Secret rag/repo-indexer-rag (RAG_BEARER_TOKEN), for CronJob repo-index
 scripts/issue-service-token.sh rag-playground   # Secret rag/rag-playground-token (key token), to sign in to the Docling Playground
 scripts/issue-service-token.sh rag-eval         # Secret rag/rag-eval-rag (RAG_EVAL_TOKEN), for CronJob rag-eval
+scripts/issue-service-token.sh rag-ml           # Secret rag/rag-ml-rag (RAG_ML_TOKEN), for CronJob rag-ml
 ```
 
 Then restart the caller it names and check rag-api's log lines show `"auth": "service-token"` for it. When no request uses `"auth": "shared-token"` any more, set `RAG_SHARED_TOKEN_ENABLED` to `"false"` in `deploy/k8s/rag-api/rag-api.yaml`. Open WebUI keeps its connection key in its database once it was saved in Admin → Settings → Connections; then paste the new token there too.
@@ -846,13 +852,13 @@ answers 503 (`dependency: postgres`) when it does not answer.
 | `rag_query_log` | rag-api, every search (`POST /query`, chat) while `QUERY_LOG_ENABLED`, except `QUERY_LOG_EXCLUDE_SERVICES` | `request_id`, service (the token's owner), endpoint, collection, the query (chat: the standalone search query), `top_k`, floor, filters; `results`: per returned chunk its rank, `doc_id`, chunk, fused, dense and rerank scores; `decisions` (reranker outcome, forced or not, candidates); `timings` |
 | `rag_feedback` | `POST /feedback` | grade 2 relevant, 1 partly, 0 not relevant, per search (`request_id`), service, document and `source` |
 | `rag_eval_runs` | `rag_api.eval --store` (CronJob rag-eval, weekly) | one row per pass: `live` (rag-api's settings), `rerank-off`, `rerank-on[@N]` with the verdict; metrics, the server's reranker status, the model check |
-| `rag_ml_models`, `rag_ml_overrides` | the training job and the admin endpoints (later phases) | empty for now |
+| `rag_ml_models`, `rag_ml_overrides` | the training job (CronJob rag-ml) and `PUT /ml/models/{kind}` | every trained version with its held-out metrics and the rule's, and the owner's overrides ([ML models](#ml-models)) |
 
 **Training reads features as serving saw them.** A search's scores are stored with it and never recomputed, so a model
 trained later learns from what was known at query time. Feedback counts only together with its logged search (same
 `request_id`, service and collection): judge your own searches. A judgement of a search that was not logged (query log
-off, excluded, past retention) is kept but never used. The eval job's searches are excluded (`["rag-eval"]`): its
-questions must not become training data.
+off, excluded, past retention) is kept but never used. The eval and training jobs' searches are excluded
+(`["rag-eval", "rag-ml"]`): their questions must not become training data.
 
 **Privacy.** `rag_query_log` holds query text: what moks-cms, seo-agent and moks-sre search, and the searches behind
 Open WebUI chats. `QUERY_LOG_ENABLED` is `"true"` in `deploy/k8s/rag-api/rag-api.yaml`; `QUERY_LOG_RETENTION_DAYS` is
@@ -882,6 +888,79 @@ each scrape and exports `rag_eval_recall_at_3{collection}` and `rag_eval_last_ru
 kubectl -n postgres-db exec -it "$(kubectl -n postgres-db get cluster postgres-cluster -o jsonpath='{.status.currentPrimary}')" \
   -c postgres -- psql -d rag -c "select at, collection, config, metrics->'all'->>'recall@3' as r3, verdict->'verdict'->>'decision' as verdict from rag_eval_runs order by at desc limit 12"
 ```
+
+## ML models
+
+moks-rag's models follow the rules of moks-cms's (seo-agent `app/seo_ml/`, its docs/seo/ML.md):
+
+- Every model has a **rule fallback**. A version is **active only if it beat its rule on held-out data**, and only for a
+  collection that has its own eval set.
+- **Stale means the rule**: a version older than 14 days (two weekly runs) is not used.
+- You **override** each model live: `auto` (the activation rule), `rule`, `model`.
+- **No training in a request or in rag-api**: CronJob `rag-ml` trains, rag-api only loads.
+- Models are **numpy arrays** (npz loaded with `allow_pickle=False`), never pickle.
+- **A search never fails because of a model**: it falls back to the rule and says why.
+
+**Model kinds:** none yet. The next phases add them one by one: the per-collection `min_dense_score`, dense/sparse
+fusion weights, a query router, a LightGBM ranker on feedback. Each kind is a module in
+`app/src/rag_api/ml/models/` that registers its name, collections, rule and loader (`ml/kinds.py`) and its trainer
+(`ml/job.py`).
+
+### Model or rule (`ml/registry.py`)
+
+Per kind and collection, the same decision as moks-cms's `mlDecision`:
+
+| Override | The model is used when… | Otherwise |
+| --- | --- | --- |
+| `auto` (no row) | a version is **active** and **fresh** (trained within 14 days) | rule |
+| `rule` | never | rule |
+| `model` | its newest version with an artifact is fresh, even if it never beat the rule | rule (stale model) |
+
+A collection's own override wins over the kind's `"*"` row. A version whose artifact does not load (checksum, format,
+the kind's own checks) is never used: the rule, labelled `rule (model failed to load)`. Without a database every
+decision is the rule.
+
+rag-api reads the registry at start-up and then every `ML_REFRESH_SECONDS` (30 s): a cheap query notices new versions,
+activations and overrides, and only then are the rows read and the usable versions (active, and the newest one for
+`model` overrides) loaded, never during a search. An override set through the API applies at once.
+
+### Training (CronJob `rag-ml`)
+
+`python -m rag_api.ml` in the **rag-ml image** (Dockerfile target `ml`: rag-api's image plus scikit-learn and LightGBM,
+with LightGBM's OpenMP runtime `libgomp1`; tag `<sha>-ml` in the `moks-rag-api` package). It runs every Sunday at
+06:17 UTC, an hour after rag-eval, and applies pending migrations first. Each trainer trains per collection, evaluates
+the model and its rule on held-out data, and stores the version with `train.register()`, which applies the rule in one
+place:
+
+| Status (`rag_ml_models.status`) | Meaning |
+| --- | --- |
+| `activated` | beat the rule, has an artifact and the collection has an eval set: searches use it |
+| `rule_kept` | did not beat the rule |
+| `fallback_to_rule` | did not activate while a previous version was active: that one is switched off at once |
+| `collecting_data` | too little data to train (the version's `notes` say how much) |
+| `no_eval_set` | beat the rule, but the collection has no eval set of its own |
+
+A trainer that fails does not stop the others; the job then exits 1. Needs `DATABASE_URL` (exits 2 without) and, for
+trainers that ask rag-api, the token of service `rag-ml` (`scripts/issue-service-token.sh rag-ml`). Run it now:
+Argo CD → `moks-rag-ml` → CronJob `rag-ml` → ⋮ → Create Job, or
+`kubectl -n rag create job --from=cronjob/rag-ml rag-ml-$(date +%s)`. Until the first kind ships it says
+"nothing to train".
+
+### Reading and overriding
+
+With the rag-admin token, or a service whose access rule has `"ml": true`:
+
+```bash
+kubectl -n rag port-forward svc/rag-api 8000:8000 &
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8000/ml/models | python3 -m json.tool
+curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"override": "rule", "collection": "*"}' http://127.0.0.1:8000/ml/models/<kind>
+```
+
+`GET` lists every kind and collection: the decision (`mode`, `label`, `version`, `reason`), the override and who set
+it, the newest version and the last eight with their metrics and the rule's. Kinds found in the database that this
+rag-api does not know are listed as `unknown_kinds`, never used. Everything ML at once: suspend CronJob `rag-ml`; after
+14 days every model is stale and every search uses its rule.
 
 ## Upgrading to 0.2.0
 
@@ -920,6 +999,9 @@ The sample documents (`tests/fixtures/documents`: text, scanned and complex-tabl
 
 The tests run a real `QdrantStore` on qdrant-client's in-memory mode (no server). In-memory Qdrant ignores payload indexes, so index behaviour is only exercised on the cluster.
 
+The trainers' libraries are an extra, `pip install -e ".[dev,ml]"` (LightGBM needs libomp on macOS: `brew install
+libomp`); rag-api and its tests never import them.
+
 The database tests (`tests/test_db.py`) need a PostgreSQL where the test role may create databases (each test gets its
 own); without one they skip. CI runs them on a `postgres:18` service container. Locally, for example:
 
@@ -930,5 +1012,5 @@ RAG_TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:55432/postgres pytest test
 
 Pushing changes under `app/**` to `main` triggers `.github/workflows/build-and-deploy.yaml`:
 1. Runs `ruff` and `pytest` on `app/`; on pull requests also builds the image for arm64 and amd64 (not pushed).
-2. Builds each architecture natively (`ubuntu-24.04-arm`, `ubuntu-24.04`), pushes `<sha>-arm64` and `<sha>-amd64`, then joins them into one multi-arch tag `ghcr.io/<owner>/moks-rag-api:<sha>` (and `:latest`) and checks it holds both.
-3. Updates `newTag` in `deploy/k8s/rag-api-image/kustomization.yaml` and commits back to `main` (`[skip ci]`), triggering ArgoCD auto-sync of `moks-rag-api` and `moks-rag-repo-index`.
+2. Builds each architecture natively (`ubuntu-24.04-arm`, `ubuntu-24.04`), pushes `<sha>-arm64` and `<sha>-amd64`, then joins them into one multi-arch tag `ghcr.io/<owner>/moks-rag-api:<sha>` (and `:latest`) and checks it holds both. The rag-ml image (Dockerfile target `ml`) goes the same way as `<sha>-ml`, in the same package.
+3. Updates both `newTag`s in `deploy/k8s/rag-api-image/kustomization.yaml` and commits back to `main` (`[skip ci]`), triggering ArgoCD auto-sync of `moks-rag-api`, `moks-rag-repo-index`, `moks-rag-eval` and `moks-rag-ml`.

@@ -5,13 +5,16 @@ name: Build and Deploy rag-api
 #                  The live docling-serve tests (tests/integration) skip: CI cannot reach the cluster.
 # image-check    → pull requests: build the image for both architectures (nothing pushed) next to the tests, so a broken
 #                  Dockerfile or a model download whose sha256 no longer matches fails before merge instead of after it;
-#                  then run the reranker model check (rag_api.rerank_check) in each image on its own architecture.
+#                  then run the reranker model check (rag_api.rerank_check) in each image on its own architecture,
+#                  and build the rag-ml image (target ml) and check it imports scikit-learn and LightGBM there.
 # build-and-push → pushes to main (and manual runs on main), after `test`: build each architecture natively
-#                  (ubuntu-24.04-arm, ubuntu-24.04) and push ghcr.io/<owner>/moks-rag-api:<sha>-arm64 and <sha>-amd64.
-# publish        → after both: join them into ghcr.io/<owner>/moks-rag-api:<sha> and :latest (one tag, both
-#                  architectures) and check that each holds linux/amd64 and linux/arm64.
-# update-manifests → then commit the new tag to deploy/k8s/rag-api-image/kustomization.yaml; Argo CD rolls it out
-#                  (on Contabo moks-rag-api and moks-rag-repo-index, on mk4 moks-rag-stack).
+#                  (ubuntu-24.04-arm, ubuntu-24.04) and push ghcr.io/<owner>/moks-rag-api:<sha>-arm64 and <sha>-amd64,
+#                  and the rag-ml image (target ml) as <sha>-ml-arm64 and <sha>-ml-amd64, in the same package (a new
+#                  package would start private, and the cluster pulls without credentials).
+# publish        → after both: join them into ghcr.io/<owner>/moks-rag-api:<sha> and :latest, and <sha>-ml (one tag,
+#                  both architectures), and check that each holds linux/amd64 and linux/arm64.
+# update-manifests → then commit the new tags to deploy/k8s/rag-api-image/kustomization.yaml; Argo CD rolls them out
+#                  (on Contabo moks-rag-api, -repo-index, -eval and -ml; on mk4 moks-rag-stack).
 #
 # Both architectures while the stack runs on both clusters: mk4 (Hetzner) nodes are arm64, the Contabo k3s nodes amd64.
 # The reranker's ONNX file (RERANKER_FILE in app/Dockerfile) is the same on both: "arm64" in its name is the export's
@@ -123,6 +126,7 @@ jobs:
           context: ./app
           file: ./app/Dockerfile
           platforms: linux/${{ matrix.arch }}
+          target: runtime
           push: false
           load: true
           tags: moks-rag-api:check-${{ matrix.arch }}
@@ -136,6 +140,30 @@ jobs:
         env:
           IMAGE: moks-rag-api:check-${{ matrix.arch }}
         run: docker run --rm --network none "$IMAGE" python -m rag_api.rerank_check
+
+      - name: Build the rag-ml image without pushing
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./app
+          file: ./app/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          target: ml
+          push: false
+          load: true
+          tags: moks-rag-ml:check-${{ matrix.arch }}
+          cache-from: |
+            type=gha,scope=rag-api-${{ matrix.arch }}
+            type=gha,scope=rag-ml-${{ matrix.arch }}
+
+      # LightGBM loads the OpenMP runtime when imported: this fails if libgomp1 is missing on this architecture.
+      - name: Check the rag-ml image on ${{ matrix.arch }}
+        env:
+          IMAGE: moks-rag-ml:check-${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker run --rm --network none "$IMAGE" python -c \
+            "import sklearn, lightgbm, rag_api.ml.job; print('scikit-learn', sklearn.__version__, 'lightgbm', lightgbm.__version__)"
+          docker run --rm --network none "$IMAGE" python -m rag_api.ml --help >/dev/null
 
   # Once per architecture, each natively on a runner of that architecture (never emulated): mk4 (Hetzner) nodes are
   # arm64, the Contabo k3s nodes amd64, and an image without a node's architecture fails there to pull ("not found").
@@ -183,10 +211,26 @@ jobs:
           context: ./app
           file: ./app/Dockerfile
           platforms: linux/${{ matrix.arch }}
+          target: runtime
           push: true
           tags: ${{ steps.meta.outputs.image_name }}:${{ github.sha }}-${{ matrix.arch }}
           cache-from: type=gha,scope=rag-api-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=rag-api-${{ matrix.arch }}
+
+      # Its own cache scope: one scope written by both builds would keep only the last one's layers.
+      - name: Build and push the rag-ml image for this architecture
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./app
+          file: ./app/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          target: ml
+          push: true
+          tags: ${{ steps.meta.outputs.image_name }}:${{ github.sha }}-ml-${{ matrix.arch }}
+          cache-from: |
+            type=gha,scope=rag-api-${{ matrix.arch }}
+            type=gha,scope=rag-ml-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=rag-ml-${{ matrix.arch }}
 
       - name: Log out
         if: always()
@@ -228,6 +272,7 @@ jobs:
           set -euo pipefail
           docker buildx imagetools create -t "$IMAGE:$TAG" "$IMAGE:$TAG-arm64" "$IMAGE:$TAG-amd64"
           docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$TAG"
+          docker buildx imagetools create -t "$IMAGE:$TAG-ml" "$IMAGE:$TAG-ml-arm64" "$IMAGE:$TAG-ml-amd64"
 
       # A tag with one architecture only would show up later, as a pod on the other kind of node that cannot pull it.
       - name: Check that both tags hold both architectures
@@ -237,7 +282,7 @@ jobs:
         run: |
           set -euo pipefail
           failed=0
-          for ref in "$IMAGE:$TAG" "$IMAGE:latest"; do
+          for ref in "$IMAGE:$TAG" "$IMAGE:latest" "$IMAGE:$TAG-ml"; do
             platforms="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$ref" |
               jq -r '[.manifests[]?.platform | select(. != null and .os != "unknown") | "\(.os)/\(.architecture)"] | sort | join(" ")')"
             echo "$ref: ${platforms:-none}"
@@ -265,7 +310,7 @@ jobs:
         with:
           ref: main
 
-      - name: Commit the new tag to deploy/k8s/rag-api-image/kustomization.yaml
+      - name: Commit the new tags to deploy/k8s/rag-api-image/kustomization.yaml
         env:
           IMAGE_NAME: ${{ needs.publish.outputs.image_name }}
           IMAGE_TAG: ${{ needs.publish.outputs.image_tag }}
@@ -279,10 +324,16 @@ jobs:
           from pathlib import Path
 
           path = Path("deploy/k8s/rag-api-image/kustomization.yaml")
-          content = path.read_text(encoding="utf-8")
-          content = re.sub(r"(newName:\s*).+", rf"\g<1>{os.environ['IMAGE_NAME']}", content, count=1)
-          content = re.sub(r"(newTag:\s*).+", rf"\g<1>{os.environ['IMAGE_TAG']}", content, count=1)
-          path.write_text(content, encoding="utf-8")
+          lines, image = path.read_text(encoding="utf-8").splitlines(keepends=True), None
+          for i, line in enumerate(lines):
+              if m := re.match(r"\s*- name:\s*(\S+)", line):
+                  image = m.group(1)
+              elif image and re.match(r"\s*newName:", line):
+                  lines[i] = re.sub(r"(newName:\s*).+", rf"\g<1>{os.environ['IMAGE_NAME']}", line)
+              elif image and re.match(r"\s*newTag:", line):
+                  tag = os.environ["IMAGE_TAG"] + ("-ml" if image == "moks-rag-ml" else "")
+                  lines[i] = re.sub(r"(newTag:\s*).+", rf"\g<1>{tag}", line)
+          path.write_text("".join(lines), encoding="utf-8")
           EOF
           }
           bump

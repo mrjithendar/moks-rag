@@ -99,6 +99,9 @@ class AccessRule(BaseModel):
     # (rag_api.eval, CronJob rag-eval): forcing the reranker on spends CPU the owner did not switch
     # on for everyone.
     eval: bool = False
+    # May read the model registry (GET /ml/models) and set a model's override (PUT
+    # /ml/models/{kind}): moks-cms's ML card. Admin implies it; it gives no index admin endpoint.
+    ml: bool = False
 
 
 class Settings(BaseSettings):
@@ -286,6 +289,16 @@ class Settings(BaseSettings):
             if not 0 <= floor <= 1:
                 raise ValueError(f"EVAL_RECALL_FLOORS: {collection} floor must be within 0..1")
         return value
+
+    # --- Models (rag_api/ml, README "ML models") ---
+    ml_refresh_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        description=(
+            "How often rag-api checks the model registry for new versions or overrides (a cheap "
+            "query; versions load only when something changed)"
+        ),
+    )
 
     # --- Observability ---
     metrics_port: int | None = Field(

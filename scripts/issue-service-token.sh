@@ -24,8 +24,9 @@ case "$service" in
   repo-indexer)   ns=rag;       secret=repo-indexer-rag;  key=RAG_BEARER_TOKEN; restart="" ;;
   rag-playground) ns=rag;       secret=rag-playground-token; key=token;         restart="" ;;
   rag-eval)       ns=rag;       secret=rag-eval-rag;      key=RAG_EVAL_TOKEN;   restart="" ;;
+  rag-ml)         ns=rag;       secret=rag-ml-rag;        key=RAG_ML_TOKEN;     restart="" ;;
   *)
-    echo "usage: $0 <moks-cms|moks-seo-agent|moks-sre-agent|open-webui|rag-admin|repo-indexer|rag-playground|rag-eval>" >&2
+    echo "usage: $0 <moks-cms|moks-seo-agent|moks-sre-agent|open-webui|rag-admin|repo-indexer|rag-playground|rag-eval|rag-ml>" >&2
     exit 2
     ;;
 esac

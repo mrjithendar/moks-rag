@@ -1,0 +1,7 @@
+"""The model kinds, one module each (the next phases: min_dense_score, fusion, router, ranker).
+
+Importing this package registers every kind (kinds.register_kind) and its trainer
+(job.register_trainer). rag-api imports it too, to load the versions, so a model module must import
+scikit-learn and LightGBM only inside its trainer (they are in the rag-ml image, not rag-api's) and
+keep its `load` to numpy.
+"""

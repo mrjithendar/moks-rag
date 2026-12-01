@@ -710,6 +710,24 @@ def test_requirements_match_pyproject() -> None:
     ]
     assert sorted(req) == sorted(project["dependencies"])
     assert all(re.match(r"^[a-z0-9_.\-\[\]]+[<>=]", r) for r in req)
+    ml = [
+        line.strip()
+        for line in (APP / "requirements-ml.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    assert sorted(ml) == sorted(project["optional-dependencies"]["ml"])
+
+
+def test_rag_api_never_imports_the_training_libraries() -> None:
+    # rag-api's image has no scikit-learn or LightGBM: serving code (and the model kinds it loads)
+    # may import them only inside the rag-ml job's trainers.
+    for path in (APP / "src" / "rag_api").rglob("*.py"):
+        top = [
+            line
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.startswith(("import ", "from "))
+        ]
+        assert not [line for line in top if re.search(r"\b(sklearn|lightgbm)\b", line)], path
 
 
 def test_documents_carry_their_https_url() -> None:
