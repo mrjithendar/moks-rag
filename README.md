@@ -49,7 +49,9 @@ moks-rag/
 │   │   ├── repo_index.py  # python -m rag_api.repo_index (CronJob repo-index)
 │   │   ├── playground/    # Docling Playground: API, conversion jobs, web page (static/)
 │   │   ├── eval.py        # python -m rag_api.eval (CronJob rag-eval)
-│   │   └── eval_sets/     # question sets shipped in the image (cms_content.yaml)
+│   │   ├── eval_sets/     # question sets shipped in the image (cms_content.yaml)
+│   │   ├── db.py          # database rag: migrations, query log, feedback, eval metrics (README "ML data")
+│   │   └── migrations/    # numbered SQL files, applied once each
 │   ├── scripts/           # rerank_reference.py (by hand, when the reranker model changes)
 │   ├── tests/             # unit and API tests; e2e/ (browser), frontend/ (node), integration/ (live docling)
 │   ├── Dockerfile
@@ -67,7 +69,7 @@ moks-rag/
 │   │   ├── open-webui/          # open-webui.yaml + routing.yaml (/chat)
 │   │   ├── qdrant/              # Qdrant's routing.yaml (/qdrant); Qdrant itself is the Helm chart in moks-rag-qdrant
 │   │   ├── repo-index/          # what to index from GitHub + the nightly CronJob
-│   │   ├── rag-eval/            # the retrieval evaluation CronJob (suspended: started by hand)
+│   │   ├── rag-eval/            # the retrieval evaluation CronJob (weekly; also started by hand)
 │   │   ├── rag-secrets.sealed-secret.yaml.template
 │   │   └── rag-secrets.external-secret.yaml.template
 │   ├── k8s-contabo/
@@ -652,9 +654,10 @@ Each repository logs a `repo_index_repo` line (files, indexed, unchanged, reject
 | `POST /ingest` | write on `collection` | JSON or multipart (`file` via docling-serve). **`doc_id` is required**: sending the same `doc_id` again replaces the document. The answer has `unchanged: true` when the stored version was identical (nothing embedded or written). A chunk too long for bge-m3's context is refused with 422 instead of being embedded from its start only. A file docling-serve does not convert completely (a page it cannot parse, a document timeout) is refused with 422 too: nothing is indexed and a stored version stays. |
 | `DELETE /documents/{doc_id}?collection=…` | write | **`collection` is required** (`all` = every collection the caller may write). `doc_id` may contain `/`. Also `DELETE /documents?doc_id=…&collection=…`. |
 | `POST /documents/list` | read | `{collection, filters}` → `{doc_ids}`: every stored doc_id, or those whose metadata matches every filter exactly (a syncing caller finds what it no longer has). |
-| `POST /query` | read | Each source has `score` (rank fusion: orders one answer only), **`dense_score`** (cosine similarity, comparable across queries) and `rerank_score` when the reranker ran. `min_dense_score` drops chunks below a cosine floor. `filters` match payload fields exactly (not `text` or `document*`; the first filter on a field indexes it). `model` must be `DEFAULT_LLM_MODEL` or `FAST_LLM_MODEL`. `rerank`: `default` (the deployment's `RERANKER_ENABLED`), `off` (any reader), `on` (needs `"eval"`); `rerank_candidates` (needs `"eval"`) overrides `RERANKER_CANDIDATES` for the search. The answer says `reranker` (applied, off, unavailable, busy, timeout, error), `rerank_candidates` (how many it read) and `timings_ms` (`embed_query`, `search`, and `rerank` when the model ran). |
+| `POST /query` | read | Each source has `score` (rank fusion: orders one answer only), **`dense_score`** (cosine similarity, comparable across queries) and `rerank_score` when the reranker ran. `min_dense_score` drops chunks below a cosine floor. `filters` match payload fields exactly (not `text` or `document*`; the first filter on a field indexes it). `model` must be `DEFAULT_LLM_MODEL` or `FAST_LLM_MODEL`. `rerank`: `default` (the deployment's `RERANKER_ENABLED`), `off` (any reader), `on` (needs `"eval"`); `rerank_candidates` (needs `"eval"`) overrides `RERANKER_CANDIDATES` for the search. The answer says `reranker` (applied, off, unavailable, busy, timeout, error), `rerank_candidates` (how many it read), `timings_ms` (`embed_query`, `search`, and `rerank` when the model ran) and `request_id` (the caller's `X-Request-ID` or rag-api's own; `POST /feedback` refers to it). |
 | `GET /v1/models`, `POST /v1/chat/completions` | read on the model's collection | OpenAI-compatible, for Open WebUI. Follow-ups are rewritten into a standalone search query with `FAST_LLM_MODEL` (`CONDENSE_FOLLOWUPS`). Open WebUI's background tasks (title, tags, follow-ups: messages starting `### Task:`) skip retrieval and use `FAST_LLM_MODEL`. |
 | `GET /admin/collections`, `POST /admin/collections/{name}/rebuild`, `…/promote`, `DELETE /admin/physical/{name}` | admin | [Index versions](#index-versions). |
+| `POST /feedback` | read on `collection` | `{request_id, collection, doc_id, label: relevant\|partly_relevant\|not_relevant, chunk_id?, source?, note?}`: one judgement per search, document and `source` (sending it again replaces it). 503 without a database ([ML data](#ml-data)). |
 | `GET /admin/reranker` | `"eval"` or admin | The reranker's switch, model (loaded, load error) and limits, and where rag-api runs: CPU architecture, int8 CPU features, container CPU limit, the node's CPUs ([Retrieval evaluation](#retrieval-evaluation)). |
 
 Prompts: the system prompt is fixed per model; retrieved chunks go in the user turn inside `<documents><document doc_id=… title=… section=… url=…>` (`url` when the document's metadata has an `https://` one) and the system prompt says they are data, not instructions (retrieved text can come from third-party pages, e.g. `seo_intel`).
@@ -709,6 +712,8 @@ All of these are empty in `deploy/k8s/rag-api/rag-api.yaml`, which means **no li
 | `DOCLING_TIMEOUT_SECONDS` | one file conversion in docling-serve (rag-api polls its async API, so no single HTTP request waits for the whole conversion) |
 | `MAX_HISTORY_MESSAGES` | earlier chat messages forwarded to the model |
 | `DEFAULT_MIN_DENSE_SCORE` | cosine floor for chat retrieval (requests can send `min_dense_score`) |
+| `QUERY_LOG_RETENTION_DAYS` | days query log and feedback rows are kept ([ML data](#ml-data)) |
+| `EVAL_RECALL_FLOORS` | Recall@3 alert floor per collection, JSON `{"cms_content": <floor>}`: `RagEvalRecallBelowFloor` fires under it |
 | `RERANKER_ENABLED`, `RERANKER_CANDIDATES`, `RERANKER_TIMEOUT_MS`, `RERANKER_MAX_CONCURRENT`, `RERANKER_THREADS` | the optional cross-encoder (`cross-encoder/ms-marco-MiniLM-L6-v2` int8, baked into the image, same model and pins as moks-seo-agent). Off; switch it on only when CronJob rag-eval's verdict passes ([Retrieval evaluation](#retrieval-evaluation)), measured with the values you will deploy. rag-api's CPU limit is 2 for it. With `RERANKER_THREADS` empty, ONNX Runtime picks its thread count from the node's CPUs, which can be more than the container's limit (`GET /admin/reranker` shows both). |
 
 ## Observability
@@ -725,6 +730,8 @@ rag-api serves Prometheus metrics on `:9464` (`METRICS_PORT`), never routed by t
 | `rag_api_upstream_errors_total{dependency,kind}` | failed calls to bge-m3, qdrant, docling-serve, litellm |
 | `rag_api_collection_info{collection,physical,mode}` | which physical collection each alias serves |
 | `rag_api_reranks_total{outcome}` | reranker outcomes per search (applied, off, unavailable, busy, timeout, error) |
+| `rag_api_db_writes_total{table,outcome}` | rows written to database `rag` ([ML data](#ml-data)); `error` never fails a search |
+| `rag_api_db_up`, `rag_eval_recall_at_3{collection}`, `rag_eval_last_run_timestamp_seconds{collection}`, `rag_eval_recall_at_3_floor{collection}` | read from the database at each scrape (only with `DATABASE_URL`): it answered; the latest live eval run's Recall@3 and when it finished; your alert floor |
 
 The stage histogram has a bucket boundary at 0.4 s, the reranker's activation limit, so whether live reranks stay under
 400 ms is read exactly rather than interpolated. In Prometheus (job `rag-api`), once the reranker runs:
@@ -753,7 +760,8 @@ and a rerank p95 under 400 ms**. CronJob `rag-eval` (`deploy/k8s/rag-eval/rag-ev
 `moks-rag-eval`) measures both on rag-api as it runs, with no restart: every question with the reranker off, then
 forced on for those searches only (`"rerank": "on"`, allowed to its token by `"eval"`), one question at a time. Each
 on-pass gets a verdict: **pass**, **fail**, or **inconclusive** when some searches were not reranked (timeout, busy,
-unavailable). The CronJob is suspended: it runs only when you start it.
+unavailable). It runs every Sunday at 05:17 UTC (also the `live` pass, stored in [ML data](#ml-data)) and whenever you
+start it.
 
 Once, before the first run:
 
@@ -819,6 +827,62 @@ RAG_EVAL_TOKEN=... python -m rag_api.eval --questions cms_content --compare-rera
 `--questions` also takes a file (`--doc-id-template 'blog:{slug}'` for one with `slugs`); `python -m rag_api.eval -h`
 lists every option.
 
+## ML data
+
+What the ML layer learns from and is judged by lives in moks-rag's own database **`rag`** on the shared CloudNativePG
+cluster (`postgres-db/postgres-cluster`, through PgBouncer in session mode). k8s-deployments creates it, with its own
+login role and Secret `rag/postgres-rag-credentials` (`postgres_databases.rag` in `vars/contabo-k3s.tfvars`, with
+`secret_name`, because namespace `rag` already holds LiteLLM's `postgres-db-credentials`), when its **Create Contabo
+k3s** workflow runs (infrastructure only). rag-api and CronJob rag-eval read `DATABASE_URL` from that Secret's `uri`.
+It is optional: without it rag-api runs as before and records nothing.
+
+The database is never in a search's way. rag-api starts and serves while PostgreSQL is down; a search's log row is
+written by a background task after the answer, and a failed write is counted (`rag_api_db_writes_total{outcome="error"}`)
+and logged once when writing starts or stops working, never raised. Only `POST /feedback` waits for the database, and
+answers 503 (`dependency: postgres`) when it does not answer.
+
+| Table | Written by | What |
+| --- | --- | --- |
+| `rag_query_log` | rag-api, every search (`POST /query`, chat) while `QUERY_LOG_ENABLED`, except `QUERY_LOG_EXCLUDE_SERVICES` | `request_id`, service (the token's owner), endpoint, collection, the query (chat: the standalone search query), `top_k`, floor, filters; `results`: per returned chunk its rank, `doc_id`, chunk, fused, dense and rerank scores; `decisions` (reranker outcome, forced or not, candidates); `timings` |
+| `rag_feedback` | `POST /feedback` | grade 2 relevant, 1 partly, 0 not relevant, per search (`request_id`), service, document and `source` |
+| `rag_eval_runs` | `rag_api.eval --store` (CronJob rag-eval, weekly) | one row per pass: `live` (rag-api's settings), `rerank-off`, `rerank-on[@N]` with the verdict; metrics, the server's reranker status, the model check |
+| `rag_ml_models`, `rag_ml_overrides` | the training job and the admin endpoints (later phases) | empty for now |
+
+**Training reads features as serving saw them.** A search's scores are stored with it and never recomputed, so a model
+trained later learns from what was known at query time. Feedback counts only together with its logged search (same
+`request_id`, service and collection): judge your own searches. A judgement of a search that was not logged (query log
+off, excluded, past retention) is kept but never used. The eval job's searches are excluded (`["rag-eval"]`): its
+questions must not become training data.
+
+**Privacy.** `rag_query_log` holds query text: what moks-cms, seo-agent and moks-sre search, and the searches behind
+Open WebUI chats. `QUERY_LOG_ENABLED` is `"true"` in `deploy/k8s/rag-api/rag-api.yaml`; `QUERY_LOG_RETENTION_DAYS` is
+empty, so rows are kept until you set a number (then rows of both tables older than that are deleted at start-up and
+daily). The shared cluster has no backups yet (k8s-deployments `postgres_backups` unset).
+
+**Migrations** are the numbered files in `app/src/rag_api/migrations/`, applied in order, once each
+(`rag_schema_migrations`), in one transaction under an advisory lock, by whoever connects first: rag-api at start-up (in
+the background, retried until the database answers), the eval job before it stores, or by hand:
+`DATABASE_URL=... python -m rag_api.db migrate`. Never edit a released file; add the next number.
+
+**Metrics and alerts.** CronJob pods end before Prometheus scrapes them, so rag-api reads the latest stored live run at
+each scrape and exports `rag_eval_recall_at_3{collection}` and `rag_eval_last_run_timestamp_seconds{collection}`, plus
+`rag_api_db_up` and your floors (`EVAL_RECALL_FLOORS`) as `rag_eval_recall_at_3_floor{collection}`. Alerts (k8s-deployments
+`deploy/minikube/observability/prometheus/files/alerts.yml`, group `rag-data`):
+
+| Alert | When |
+| --- | --- |
+| `RagEvalNotRunning` | no live eval run stored for 14 days (twice the weekly schedule) |
+| `RagEvalRecallBelowFloor` | the latest live Recall@3 is under your floor; never without `EVAL_RECALL_FLOORS` |
+| `RagDatabaseUnreachable` | rag-api has a `DATABASE_URL` but the database has not answered its scrapes for 15 minutes |
+| `RagDataLayerFailing` | rows of a table failed to be written in the last hour |
+
+**Reading it:** pgAdmin (`https://jithendar.com/postgres/`, database `rag`), or
+
+```bash
+kubectl -n postgres-db exec -it "$(kubectl -n postgres-db get cluster postgres-cluster -o jsonpath='{.status.currentPrimary}')" \
+  -c postgres -- psql -d rag -c "select at, collection, config, metrics->'all'->>'recall@3' as r3, verdict->'verdict'->>'decision' as verdict from rag_eval_runs order by at desc limit 12"
+```
+
 ## Upgrading to 0.2.0
 
 1. Deploy (merge). On start-up the empty 0.1.0 collections become aliases for `__v2` (on 2026-11-26 all three had 0 points). If one has points by then, it stays in service as `legacy`: re-send its documents from the caller (moks-cms Admin → Integrations → Hybrid RAG → Reindex all posts; seo-agent `seo_intel_sync_flow`; `moks shared-kb sync --all`), then `promote?drop_legacy=true`.
@@ -855,6 +919,14 @@ DOCLING_IT_URL=http://127.0.0.1:15001 pytest tests/integration -s   # the sample
 The sample documents (`tests/fixtures/documents`: text, scanned and complex-table PDFs, DOCX, PPTX, XLSX, HTML, PNG, JPEG) are written by `tests/integration/make_documents.py`; `tests/fixtures/docling` are real docling-serve 1.39.0 answers.
 
 The tests run a real `QdrantStore` on qdrant-client's in-memory mode (no server). In-memory Qdrant ignores payload indexes, so index behaviour is only exercised on the cluster.
+
+The database tests (`tests/test_db.py`) need a PostgreSQL where the test role may create databases (each test gets its
+own); without one they skip. CI runs them on a `postgres:18` service container. Locally, for example:
+
+```bash
+initdb -D /tmp/rag-pg -U postgres --auth=trust && pg_ctl -D /tmp/rag-pg -o "-p 55432" -w start
+RAG_TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:55432/postgres pytest tests/test_db.py
+```
 
 Pushing changes under `app/**` to `main` triggers `.github/workflows/build-and-deploy.yaml`:
 1. Runs `ruff` and `pytest` on `app/`; on pull requests also builds the image for arm64 and amd64 (not pushed).

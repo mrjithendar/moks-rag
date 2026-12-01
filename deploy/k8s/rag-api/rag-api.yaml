@@ -144,6 +144,29 @@ spec:
               value: ""
             - name: RERANKER_THREADS
               value: ""
+            # --- ML data (README "ML data"): database rag on the shared CloudNativePG cluster. k8s-deployments'
+            # Terraform (postgres_databases.rag) creates it and Secret postgres-rag-credentials. Optional: without
+            # it rag-api runs as before and records nothing; searches never wait for the database. ---
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-rag-credentials
+                  key: uri
+                  optional: true
+            # Every search (query text, returned doc_ids with their scores, timings) goes to rag_query_log, the data
+            # the router and ranker learn from. Open WebUI chats are searches too. "false" stops it.
+            - name: QUERY_LOG_ENABLED
+              value: "true"
+            # Never logged: the eval job (its questions must not become training data).
+            - name: QUERY_LOG_EXCLUDE_SERVICES
+              value: '["rag-eval"]'
+            # Days kept (query log and feedback); empty = kept. The owner sets the number.
+            - name: QUERY_LOG_RETENTION_DAYS
+              value: ""
+            # Recall@3 alert floor per collection, JSON {"cms_content": <floor>}: RagEvalRecallBelowFloor fires under it
+            # (k8s-deployments alerts.yml). Empty = no floor, no alert. The owner sets the numbers.
+            - name: EVAL_RECALL_FLOORS
+              value: ""
             # --- Docling Playground (README "Docling Playground") ---
             # Where conversion results are kept; empty turns the playground off.
             - name: PLAYGROUND_DIR

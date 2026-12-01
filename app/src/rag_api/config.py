@@ -9,7 +9,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 CollectionName = Literal["sre_knowledge", "cms_content", "seo_intel", "github_repos"]
@@ -244,6 +244,48 @@ class Settings(BaseSettings):
     reranker_threads: int | None = Field(
         default=None, ge=1, description="Empty = ONNX Runtime default"
     )
+
+    # --- Database: what the ML layer records (db.py, README "ML data") ---
+    database_url: str = Field(
+        default="",
+        description=(
+            "moks-rag's database rag (Secret postgres-rag-credentials, key uri). Empty = "
+            "nothing is recorded, POST /feedback answers 503; searches never depend on it"
+        ),
+    )
+    query_log_enabled: bool = Field(
+        default=False,
+        description="Write every search (query, results with scores, timings) to rag_query_log",
+    )
+    query_log_exclude_services: list[str] = Field(
+        default_factory=list,
+        description=(
+            'Services whose searches are never logged, JSON ["rag-eval"]: the eval job, whose '
+            "questions must not become training data"
+        ),
+    )
+    query_log_retention_days: float | None = Field(
+        default=None,
+        gt=0,
+        description="Query log and feedback rows older than this are deleted daily (empty = kept)",
+    )
+    eval_recall_floors: dict[str, float] = Field(
+        default_factory=dict,
+        description=(
+            'Recall@3 alert floor per collection, JSON {"cms_content": <floor>}: exported as '
+            "rag_eval_recall_at_3_floor; RagEvalRecallBelowFloor fires under it (empty = no alert)"
+        ),
+    )
+
+    @field_validator("eval_recall_floors")
+    @classmethod
+    def _floors_are_collections(cls, value: dict[str, float]) -> dict[str, float]:
+        for collection, floor in value.items():
+            if collection not in COLLECTIONS:
+                raise ValueError(f"EVAL_RECALL_FLOORS: unknown collection {collection!r}")
+            if not 0 <= floor <= 1:
+                raise ValueError(f"EVAL_RECALL_FLOORS: {collection} floor must be within 0..1")
+        return value
 
     # --- Observability ---
     metrics_port: int | None = Field(

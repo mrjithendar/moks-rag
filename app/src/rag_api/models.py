@@ -159,6 +159,37 @@ class QueryResponse(BaseModel):
             "ran (how long the search waited for it; loading the model is not counted)"
         ),
     )
+    request_id: str | None = Field(
+        default=None,
+        description="This search's id (also the X-Request-ID header): POST /feedback refers to it",
+    )
+
+
+class FeedbackRequest(BaseModel):
+    """A judgement of one returned document for one search (POST /feedback)."""
+
+    request_id: str = Field(
+        pattern=r"^[A-Za-z0-9._:\-]{1,128}$",
+        description="The search's request_id (QueryResponse.request_id)",
+    )
+    collection: CollectionName
+    doc_id: str = Field(min_length=1, max_length=512)
+    chunk_id: str | None = Field(default=None, max_length=128, description="Optional: the chunk")
+    label: Literal["relevant", "partly_relevant", "not_relevant"]
+    source: str = Field(
+        default="caller",
+        pattern=r"^[a-z0-9_.\-]{1,40}$",
+        description="Who judged: a user's click, a crew citing it, the owner (one judgement each)",
+    )
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class FeedbackResponse(BaseModel):
+    id: int
+    request_id: str
+    doc_id: str
+    label: str
+    service: str
 
 
 # --- OpenAI-compatible schemas for Open WebUI ---

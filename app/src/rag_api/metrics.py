@@ -88,6 +88,11 @@ RERANKS = Counter(
     "Reranker outcomes (applied, off, unavailable, busy, timeout, error)",
     ["outcome"],
 )
+DB_WRITES = Counter(
+    "rag_api_db_writes_total",
+    "Rows written to rag-api's database by table and outcome (ok, error); never fails a search",
+    ["table", "outcome"],
+)
 COLLECTION_INFO = Gauge(
     "rag_api_collection_info",
     "1 for the physical collection each logical collection is served from",

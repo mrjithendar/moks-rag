@@ -1,8 +1,8 @@
 name: Build and Deploy rag-api
 
-# test           → every run: ruff (lint + format), pytest (the playground's browser tests included, in Chromium)
-#                  and the playground's JavaScript tests (node --test). The live docling-serve tests
-#                  (tests/integration) skip: CI cannot reach the cluster.
+# test           → every run: ruff (lint + format), pytest (the playground's browser tests included, in Chromium; the
+#                  database tests on a PostgreSQL service container) and the playground's JavaScript tests (node --test).
+#                  The live docling-serve tests (tests/integration) skip: CI cannot reach the cluster.
 # image-check    → pull requests: build the image for both architectures (nothing pushed) next to the tests, so a broken
 #                  Dockerfile or a model download whose sha256 no longer matches fails before merge instead of after it;
 #                  then run the reranker model check (rag_api.rerank_check) in each image on its own architecture.
@@ -46,6 +46,20 @@ jobs:
     name: Lint and Test rag-api
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
+    # The database tests (tests/test_db.py) on a real PostgreSQL, the major version the shared CloudNativePG cluster
+    # runs. A throwaway container that only this job reaches: trust authentication, no password.
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     defaults:
       run:
         working-directory: app
@@ -74,6 +88,8 @@ jobs:
       - name: pytest
         env:
           PLAYGROUND_E2E_REQUIRED: "1" # a missing browser fails instead of skipping
+          RAG_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/postgres
+          RAG_TEST_DATABASE_REQUIRED: "1" # a missing database fails instead of skipping
         run: pytest -q
 
       # The runner image's Node; the playground's scripts need no packages.

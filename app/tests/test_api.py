@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from rag_api.docling import DoclingClient
@@ -415,6 +416,107 @@ def test_query_rerank_switch_is_for_eval(fakes: dict[str, Any]) -> None:
         assert status_body["reranker"]["model"] == "onnx:fake"
         assert {"arch", "node_cpus", "cpu_limit", "int8_cpu_features"} <= set(status_body["host"])
         assert client.get("/admin/reranker", headers=svc("moks-cms")).status_code == 403
+
+
+class FakeRecords:
+    """db.Records without a database: what rag-api asked it to write."""
+
+    def __init__(self, fail: bool = False) -> None:
+        self.queries: list[dict[str, Any]] = []
+        self.feedback: list[dict[str, Any]] = []
+        self.fail = fail
+
+    def log_query(self, row: dict[str, Any]) -> None:
+        self.queries.append(row)
+
+    async def add_feedback(self, row: dict[str, Any]) -> int:
+        if self.fail:
+            raise UpstreamError(
+                "postgres", "could not store feedback (OperationalError)", kind="unavailable"
+            )
+        self.feedback.append(row)
+        return len(self.feedback)
+
+
+def test_query_log_rows(fakes: dict[str, Any]) -> None:
+    store = FakeRecords()
+    settings = make_settings(query_log_enabled=True, query_log_exclude_services=["open-webui"])
+    with build_client(settings, fakes, records=store) as client:
+        ingest(client, "cms_content", "blog:helm", "Helm renders templates; Kustomize patches.")
+        body = {"collection": "cms_content", "query": "helm templates", "top_k": 3}
+        resp = client.post(
+            "/query",
+            headers={**svc("moks-cms"), "X-Request-ID": "req-7"},
+            json={**body, "include_answer": False, "filters": {"lang": "en"}},
+        )
+        assert resp.status_code == 200 and resp.json()["request_id"] == "req-7"
+        (row,) = store.queries
+        assert row["request_id"] == "req-7" and row["service"] == "moks-cms"
+        assert row["endpoint"] == "query" and row["query"] == "helm templates" and row["top_k"] == 3
+        assert row["filters"] == {"lang": "en"}
+        assert row["decisions"] == {"reranker": "off", "rerank": "default", "rerank_candidates": 0}
+        assert set(row["timings"]) == {"embed_query", "search"}
+        assert row["results"] == []  # the filter matched nothing: still logged
+        client.post("/query", headers=svc("moks-cms"), json={**body, "include_answer": False})
+        first = store.queries[-1]["results"][0]
+        assert first["rank"] == 1 and first["doc_id"] == "blog:helm"
+        assert first["dense_score"] is not None and first["chunk_index"] == 0
+
+        # Chat is logged with the query it searched; excluded services never are.
+        chat = {"model": "moks-cms", "messages": [{"role": "user", "content": "helm?"}]}
+        assert client.post("/v1/chat/completions", headers=auth(), json=chat).status_code == 200
+        assert store.queries[-1]["endpoint"] == "chat" and store.queries[-1]["top_k"] == 6
+        assert store.queries[-1]["service"] == "shared-token"  # never the claimed name
+        count = len(store.queries)
+        owui = client.post("/v1/chat/completions", headers=svc("open-webui"), json=chat)
+        assert owui.status_code == 200 and len(store.queries) == count
+
+    off = FakeRecords()
+    with build_client(make_settings(), fakes, records=off) as client:  # QUERY_LOG_ENABLED false
+        body = {"collection": "cms_content", "query": "helm", "include_answer": False}
+        assert client.post("/query", headers=auth(), json=body).status_code == 200
+        assert off.queries == []
+
+
+def test_feedback(fakes: dict[str, Any], client: TestClient) -> None:
+    body = {"request_id": "req-7", "collection": "cms_content", "doc_id": "blog:helm"}
+    # No database: refused, saying why.
+    none = client.post("/feedback", headers=svc("moks-cms"), json={**body, "label": "relevant"})
+    assert none.status_code == 503 and "DATABASE_URL" in none.json()["detail"]
+
+    store = FakeRecords()
+    with build_client(make_settings(), fakes, records=store) as c:
+        ok = c.post("/feedback", headers=svc("moks-cms"), json={**body, "label": "partly_relevant"})
+        assert ok.status_code == 200, ok.text
+        assert ok.json() == {
+            "id": 1,
+            "request_id": "req-7",
+            "doc_id": "blog:helm",
+            "label": "partly_relevant",
+            "service": "moks-cms",
+        }
+        assert store.feedback[0]["grade"] == 1 and store.feedback[0]["source"] == "caller"
+        assert (
+            c.post("/feedback", headers=svc("moks-cms"), json={**body, "label": "meh"}).status_code
+            == 422
+        )
+        bad_id = {**body, "request_id": "has spaces", "label": "relevant"}
+        assert c.post("/feedback", headers=svc("moks-cms"), json=bad_id).status_code == 422
+        other = {**body, "collection": "sre_knowledge", "label": "relevant"}
+        assert c.post("/feedback", headers=svc("moks-cms"), json=other).status_code == 403
+
+    with build_client(make_settings(), fakes, records=FakeRecords(fail=True)) as c:
+        down = c.post("/feedback", headers=svc("moks-cms"), json={**body, "label": "relevant"})
+        assert down.status_code == 503 and down.json()["dependency"] == "postgres"
+
+
+def test_eval_recall_floors_are_validated() -> None:
+    import pydantic
+
+    assert make_settings(eval_recall_floors={"cms_content": 0.8}).eval_recall_floors
+    for bad in ({"nope": 0.5}, {"cms_content": 1.5}):
+        with pytest.raises(pydantic.ValidationError):
+            make_settings(eval_recall_floors=bad)
 
 
 def test_query_rejects_unknown_model(client: TestClient) -> None:
