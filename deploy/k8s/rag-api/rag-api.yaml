@@ -21,13 +21,14 @@ automountServiceAccountToken: false
 #   open-webui      reads every collection (the four virtual models)
 #   rag-eval        the evaluation jobs (CronJobs rag-eval, rag-eval-draft, deploy/k8s/rag-eval): reads every
 #                   collection; "eval" lets it force the reranker on or off per search, read GET /admin/reranker and
-#                   draft eval questions (POST /eval/draft; README "Retrieval evaluation", "Eval sets")
+#                   draft eval questions (POST /eval/draft; README "Retrieval evaluation", docs/ML.md "Eval sets")
 #   rag-ml          the training job (CronJob rag-ml, deploy/k8s/rag-ml): reads every collection to embed or run eval
 #                   questions ("eval": the same per-search switches, plus fusion_weights, the fusion lists, the
 #                   route of an "auto" search, /eval/embed and /eval/route-labels); it writes models to the
 #                   database, not here
-#   "ml": true      reads the model registry and sets overrides (GET /ml/models, PUT /ml/models/{kind}; README
-#                   "ML models"); admin implies it. Give it to moks-cms when its ML card arrives.
+#   "ml": true      reads the model registry, sets overrides and asks for training runs (GET /ml/models, PUT
+#                   /ml/models/{kind}, POST /ml/run; docs/ML.md); admin implies it. moks-cms has it for its ML card
+#                   (Settings > AI & models > ML & retrieval).
 #   rag-admin       index versions (/admin/*); issue its token only when needed
 apiVersion: v1
 kind: ConfigMap
@@ -40,7 +41,7 @@ metadata:
 data:
   policy.json: |
     {
-      "moks-cms": {"read": ["cms_content"], "write": ["cms_content"]},
+      "moks-cms": {"read": ["cms_content"], "write": ["cms_content"], "ml": true},
       "moks-seo-agent": {"read": ["seo_intel", "cms_content"], "write": ["seo_intel"]},
       "moks-sre-agent": {"read": ["sre_knowledge"], "write": ["sre_knowledge"]},
       "repo-indexer": {"read": ["github_repos"], "write": ["github_repos"]},
@@ -138,7 +139,7 @@ spec:
             - name: MAX_HISTORY_MESSAGES # earlier chat messages forwarded to the model
               value: ""
             # Cosine floor for chat retrieval (requests can send their own). An active min_dense_score model
-            # (README "ML models") replaces it; PUT /ml/models/min_dense_score {"override": "rule"} restores it.
+            # (docs/ML.md "Models") replaces it; PUT /ml/models/min_dense_score {"override": "rule"} restores it.
             - name: DEFAULT_MIN_DENSE_SCORE
               value: ""
             # --- Reranker (baked into the image, off). Switch it on only after CronJob rag-eval's verdict passes
@@ -154,7 +155,7 @@ spec:
               value: ""
             - name: RERANKER_THREADS
               value: ""
-            # --- ML data (README "ML data"): database rag on the shared CloudNativePG cluster. k8s-deployments'
+            # --- ML data (docs/ML.md "Data"): database rag on the shared CloudNativePG cluster. k8s-deployments'
             # Terraform (postgres_databases.rag) creates it and Secret postgres-rag-credentials. Optional: without
             # it rag-api runs as before and records nothing; searches never wait for the database. ---
             - name: DATABASE_URL

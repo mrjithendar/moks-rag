@@ -68,7 +68,7 @@ COPY --chown=rag:rag src ./src
 
 USER rag
 
-# The rag-ml image (CronJob rag-ml: python -m rag_api.ml, README "ML models"): rag-api's image plus scikit-learn and
+# The rag-ml image (CronJob rag-ml: python -m rag_api.ml, docs/ML.md "Models"): rag-api's image plus scikit-learn and
 # LightGBM, which train the models. rag-api's own image never has them: it only loads the trained numpy arrays.
 # LightGBM needs the OpenMP runtime (libgomp1), which python:3.12-slim lacks. CI builds it as <sha>-ml.
 FROM base AS ml

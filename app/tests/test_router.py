@@ -1,6 +1,6 @@
 """Model kind router (rag_api/ml/models/router.py): the student and its numpy softmax, the
 threshold held out, the teacher's labels (labeling.py), and "auto" searches with and without a
-router (README "ML models"). The trainer against a database is in test_db.py."""
+router (docs/ML.md "Models"). The trainer against a database is in test_db.py."""
 
 from __future__ import annotations
 

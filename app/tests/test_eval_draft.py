@@ -1,4 +1,4 @@
-"""Eval-set drafts (README "Eval sets"): what the fast model is asked and how its reply is read
+"""Eval-set drafts (docs/ML.md "Eval sets"): what the fast model is asked and how its reply is read
 (drafting.py), the passage a draft starts from (QdrantStore.passage), POST /eval/draft, and the
 drafting CLI (eval_draft.py) end to end against rag-api with a fake LiteLLM."""
 

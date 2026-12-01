@@ -1,5 +1,5 @@
 """Model kind min_dense_score: a cosine floor per collection, so a question the collection cannot
-answer gets nothing convincing back (README "ML models").
+answer gets nothing convincing back (docs/ML.md "Models").
 
 Rule: no floor (POST /query), or DEFAULT_MIN_DENSE_SCORE (chat; empty = no floor). A request's own
 min_dense_score always wins over both.

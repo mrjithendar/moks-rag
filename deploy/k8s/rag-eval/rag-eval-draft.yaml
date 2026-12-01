@@ -1,4 +1,4 @@
-# Eval-set drafts (README "Eval sets"): rag-api's image running `python -m rag_api.eval_draft --missing` against
+# Eval-set drafts (docs/ML.md "Eval sets"): rag-api's image running `python -m rag_api.eval_draft --missing` against
 # rag-api with rag-eval's token. For every collection without a confirmed eval set of its own (rag_api/eval_sets in
 # the image) that holds documents, FAST_LLM_MODEL (Haiku) drafts questions from what it holds (POST /eval/draft: rag-api
 # makes the LLM call, counted as purpose eval_draft), and each one is searched once to list what you review it

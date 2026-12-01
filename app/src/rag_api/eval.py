@@ -37,7 +37,7 @@ Question files (YAML):
 
     collection: cms_content            # optional, --collection wins
     doc_id_template: "blog:{slug}"     # optional: how `slugs` map to doc_ids
-    status: confirmed                  # only a confirmed set trains models (README "Eval sets")
+    status: confirmed                  # only a confirmed set trains models (docs/ML.md "Eval sets")
     questions:
       - id: c01
         question: What is the difference between Helm and Kustomize?

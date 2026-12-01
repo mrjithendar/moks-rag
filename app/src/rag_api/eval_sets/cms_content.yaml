@@ -5,7 +5,7 @@
 # (src/lib/rag/sync.ts ragDocId), so `slugs` become "blog:<slug>". The image needs the file, hence the copy. moks-cms's
 # file stays the one to edit: when it changes, copy it here again and note the commit.
 # moks-rag ignores `anchors` (it ranks documents, not sections) and `version`.
-# `status: confirmed` (the third key added here) lets models train on it (README "Eval sets"): the questions were
+# `status: confirmed` (the third key added here) lets models train on it (docs/ML.md "Eval sets"): the questions were
 # written by hand in moks-cms. Add it again when you copy the file again.
 #
 # ---- moks-cms's file, from here on ----

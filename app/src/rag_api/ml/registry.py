@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -369,3 +369,107 @@ class ModelRegistry:
             "error": self.error,
             "stale_after_days": STALE_AFTER.days,
         }
+
+
+# What rag_ml_fallback{reason} says: a model that should be used is not.
+FALLBACKS = {
+    "rule (stale model)": "stale",  # older than STALE_AFTER: the weekly run did not refresh it
+    "rule (model failed to load)": "load_failed",  # its artifact does not load
+}
+
+
+def _numbers(prefix: str, values: Any) -> Iterator[tuple[str, float]]:
+    """The numeric leaves of a metrics dict, one level of nesting deep, as (name, value)."""
+    if not isinstance(values, dict):
+        return
+    for key, value in values.items():
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int | float):
+            yield f"{prefix}{key}", float(value)
+        elif isinstance(value, dict):
+            for inner, number in value.items():
+                if isinstance(number, int | float) and not isinstance(number, bool):
+                    yield f"{prefix}{key}_{inner}", float(number)
+
+
+class MlMetricsCollector:
+    """Exports the model registry on every Prometheus scrape of rag-api, from the snapshot it holds
+    in memory (no database query; docs/ML.md "Metrics and alerts"):
+
+    - rag_ml_metric{model,collection,metric}: the held-out metrics of the version a search uses
+      (or, under the rule, the newest), `held_out_<name>`, and the rule's, `rule_held_out_<name>`
+    - rag_ml_model_in_use{model,collection}: 1 when searches use the model, 0 when the rule
+    - rag_ml_fallback{model,collection,reason}: 1 when a model that should be used is not: stale
+      (older than 14 days), load_failed, or no_longer_beats_rule (a run switched it off). Absent
+      otherwise, and when the owner chose the rule (override rule)
+    - rag_ml_version_age_seconds{model,collection}: age of that version
+    """
+
+    def __init__(self, registry: ModelRegistry, clock: Callable[[], datetime] = utcnow) -> None:
+        self._registry = registry
+        self._clock = clock
+
+    def describe(self) -> Iterator[Any]:
+        from prometheus_client.core import GaugeMetricFamily
+
+        yield GaugeMetricFamily("rag_ml_metric", "", labels=["model", "collection", "metric"])
+        yield GaugeMetricFamily("rag_ml_model_in_use", "", labels=["model", "collection"])
+        yield GaugeMetricFamily("rag_ml_fallback", "", labels=["model", "collection", "reason"])
+        yield GaugeMetricFamily("rag_ml_version_age_seconds", "", labels=["model", "collection"])
+
+    def collect(self) -> Iterator[Any]:
+        from prometheus_client.core import GaugeMetricFamily
+
+        metric = GaugeMetricFamily(
+            "rag_ml_metric",
+            "Held-out metrics of the version in use (or the newest) and of its rule",
+            labels=["model", "collection", "metric"],
+        )
+        in_use = GaugeMetricFamily(
+            "rag_ml_model_in_use",
+            "1 when searches use the model, 0 when they use its rule",
+            labels=["model", "collection"],
+        )
+        fallback = GaugeMetricFamily(
+            "rag_ml_fallback",
+            "1 when a model that should be used is not (stale, load_failed, no_longer_beats_rule)",
+            labels=["model", "collection", "reason"],
+        )
+        age = GaugeMetricFamily(
+            "rag_ml_version_age_seconds",
+            "Age of the version in use (or the newest)",
+            labels=["model", "collection"],
+        )
+        now = self._clock()
+        for row in self._registry.overview()["models"]:
+            labels = [row["kind"], row["collection"]]
+            decision = row["decision"]
+            in_use.add_metric(labels, 1.0 if decision["mode"] == "model" else 0.0)
+            history = row["history"]
+            version = next((v for v in history if v["version"] == decision["version"]), None)
+            version = version or next((v for v in history if v["active"]), None) or row["latest"]
+            if version is not None:
+                for name, value in _numbers("held_out_", version["metrics"].get("held_out")):
+                    metric.add_metric([*labels, name], value)
+                rule = (version.get("rule_metrics") or {}).get("held_out")
+                for name, value in _numbers("rule_held_out_", rule):
+                    metric.add_metric([*labels, name], value)
+                trained = datetime.fromisoformat(version["trained_at"])
+                age.add_metric(labels, (now - trained).total_seconds())
+            reason = FALLBACKS.get(decision["label"])
+            latest = row["latest"]
+            if (
+                reason is None
+                and decision["mode"] == "rule"
+                and decision["override"] != "rule"
+                and latest is not None
+                and latest["status"] == "fallback_to_rule"
+            ):
+                reason = "no_longer_beats_rule"
+            if reason is not None:
+                fallback.add_metric([*labels, reason], 1.0)
+        yield metric
+        yield in_use
+        yield fallback
+        yield age

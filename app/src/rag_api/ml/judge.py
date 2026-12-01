@@ -1,4 +1,4 @@
-"""How a model is judged against its rule on held-out data (README "ML models"), the same for every
+"""How a model is judged against its rule on held-out data (docs/ML.md "Models"), the same for every
 kind: on eval questions, the rank of each question's first expected document, None when it was not
 found (fusion_weights, router); on graded searches, a score per search (ranker, `sign_test`).
 

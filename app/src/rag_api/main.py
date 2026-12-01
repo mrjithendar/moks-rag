@@ -43,8 +43,9 @@ from rag_api.errors import (
 from rag_api.indexer import Indexer, IngestDoc, NoIndexableText, record_ingest
 from rag_api.llm import DONE, LiteLLMClient, LLMStream
 from rag_api.ml import models as _model_kinds  # noqa: F401 - registers the model kinds
+from rag_api.ml import runs as ml_runs
 from rag_api.ml.kinds import GLOBAL, KINDS
-from rag_api.ml.registry import MlStore, ModelRegistry
+from rag_api.ml.registry import MlMetricsCollector, MlStore, ModelRegistry
 from rag_api.models import (
     ChatCompletionChoice,
     ChatCompletionMessageOut,
@@ -67,6 +68,8 @@ from rag_api.models import (
     ListDocumentsResponse,
     MlModelsResponse,
     MlOverrideRequest,
+    MlRunRequest,
+    MlRunResponse,
     ModelCard,
     ModelListResponse,
     QueryRequest,
@@ -232,8 +235,11 @@ def create_app(
         )
         if cfg.metrics_port:
             metrics.start_metrics_server(cfg.metrics_port)
-        collector = EvalMetricsCollector(cfg) if cfg.database_url and cfg.metrics_port else None
-        exported = registered(collector) if collector is not None else contextlib.nullcontext()
+        exported = contextlib.ExitStack()
+        if cfg.metrics_port:
+            exported.enter_context(registered(MlMetricsCollector(application.state.models)))
+            if cfg.database_url:
+                exported.enter_context(registered(EvalMetricsCollector(cfg)))
 
         if cfg.ensure_collections_on_startup:
             try:
@@ -1147,7 +1153,7 @@ def create_app(
             ml=ml,
         )
 
-    # --- Relevance feedback (db.py, README "ML data") ---
+    # --- Relevance feedback (db.py, docs/ML.md "Data") ---
 
     @app.post("/feedback", response_model=FeedbackResponse, tags=["rag"])
     async def feedback(
@@ -1449,12 +1455,64 @@ def create_app(
         log_event("collection_promoted", request_id=principal.request_id, collection=logical)
         return {"collection": logical, "serving": state.serving, "mode": state.mode}
 
-    # --- Models (ml/, README "ML models") ---
+    # --- Models (ml/, docs/ML.md "Models") ---
+
+    async def latest_runs(request: Request) -> list[dict[str, Any]]:
+        """The latest training runs, or none when the database does not answer (the registry,
+        held in memory, still does)."""
+        records: Records | None = request.app.state.records
+        if records is None:
+            return []
+        try:
+            async with records.pool.connection() as conn:
+                return await ml_runs.recent(conn)
+        except Exception:  # noqa: BLE001 - runs are extra information
+            return []
 
     @app.get("/ml/models", response_model=MlModelsResponse, tags=["ml"])
     async def ml_models(request: Request, principal: Principal = AuthDep) -> MlModelsResponse:
         principal.require_ml()
-        return MlModelsResponse(**request.app.state.models.overview())
+        overview = request.app.state.models.overview()
+        return MlModelsResponse(**overview, runs=await latest_runs(request))
+
+    @app.post("/ml/run", response_model=MlRunResponse, status_code=202, tags=["ml"])
+    async def ml_run(
+        payload: MlRunRequest, request: Request, principal: Principal = AuthDep
+    ) -> MlRunResponse:
+        """Ask for a training run now: recorded in rag_ml_runs, run by CronJob rag-ml-requests
+        within a minute (docs/ML.md "Run now"). rag-api itself never trains or starts a Job."""
+        principal.require_ml()
+        unknown = sorted(set(payload.kinds) - set(KINDS))
+        if unknown:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"unknown model kinds {unknown} (known: {sorted(KINDS)})",
+            )
+        records: Records | None = request.app.state.records
+        if records is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Runs are asked for through the database, and rag-api has none "
+                "(DATABASE_URL)",
+            )
+        try:
+            async with records.pool.connection() as conn:
+                run, queued = await ml_runs.request(
+                    conn, principal.service_name, sorted(set(payload.kinds))
+                )
+        except Exception as exc:
+            raise UpstreamError(
+                "postgres", f"could not queue the run ({type(exc).__name__})", kind="unavailable"
+            ) from exc
+        log_event(
+            "ml_run_requested",
+            request_id=principal.request_id,
+            service=principal.service_name,
+            kinds=run["kinds"],
+            run_id=run["id"],
+            queued=queued,
+        )
+        return MlRunResponse(run=run, queued=queued)
 
     @app.put("/ml/models/{kind}", response_model=MlModelsResponse, tags=["ml"])
     async def ml_override(
@@ -1499,9 +1557,9 @@ def create_app(
             before=before,
             after=payload.override,
         )
-        return MlModelsResponse(**registry.overview())
+        return MlModelsResponse(**registry.overview(), runs=await latest_runs(request))
 
-    # --- Eval-set drafts (drafting.py, README "Eval sets") ---
+    # --- Eval-set drafts (drafting.py, docs/ML.md "Eval sets") ---
 
     @app.post("/eval/draft", response_model=EvalDraftResponse, tags=["eval"])
     async def eval_draft(
@@ -1581,7 +1639,7 @@ def create_app(
             **extra,
         )
 
-    # --- The router's training data (ml/models/router.py, README "ML models") ---
+    # --- The router's training data (ml/models/router.py, docs/ML.md "Models") ---
 
     @app.post("/eval/embed", response_model=EvalEmbedResponse, tags=["eval"])
     async def eval_embed(

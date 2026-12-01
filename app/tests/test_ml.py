@@ -328,3 +328,69 @@ def test_ml_endpoints(fakes: dict[str, Any], demo_kind: kinds.Kind) -> None:
         assert (
             client.put("/ml/models/demo", headers=ml, json={"override": "rule"}).status_code == 503
         )
+        no_db = client.post("/ml/run", headers=ml, json={})
+        assert no_db.status_code == 503 and "DATABASE_URL" in no_db.json()["detail"]
+        assert client.post("/ml/run", headers=svc("moks-cms"), json={}).status_code == 403
+
+
+async def test_ml_metrics_collector(demo_kind: kinds.Kind) -> None:
+    """rag_ml_* from the registry's snapshot: what each model scored held out and its rule, whether
+    searches use it, how old it is, and when a model that should be used is not."""
+    from dataclasses import replace
+
+    from prometheus_client import CollectorRegistry
+
+    from rag_api.ml.registry import MlMetricsCollector
+
+    blob = good()
+    held_out = {"recall@3": 0.8, "mcnemar": {"p": 0.01, "model_only": 5}, "gained_ids": ["a"]}
+    store = FakeStore()
+    store.add(
+        replace(
+            version(1, "v1", active=True, status="activated", artifact=blob),
+            metrics={"held_out": held_out},
+            rule_metrics={"held_out": {"recall@3": 0.7}},
+        ),
+        blob,
+    )
+    stale = version(2, "v1", active=True, status="activated", artifact=blob, age_days=20)
+    store.add(replace(stale, collection="seo_intel"), blob)
+    registry = ModelRegistry(store, clock=lambda: NOW)  # type: ignore[arg-type]
+    await registry.refresh()
+    scraped = CollectorRegistry()
+    scraped.register(MlMetricsCollector(registry, clock=lambda: NOW))
+
+    def value(name: str, collection: str, **labels: str) -> float | None:
+        return scraped.get_sample_value(name, {"model": "demo", "collection": collection, **labels})
+
+    assert value("rag_ml_model_in_use", "cms_content") == 1
+    assert value("rag_ml_metric", "cms_content", metric="held_out_recall@3") == 0.8
+    assert value("rag_ml_metric", "cms_content", metric="held_out_mcnemar_p") == 0.01
+    assert value("rag_ml_metric", "cms_content", metric="rule_held_out_recall@3") == 0.7
+    assert value("rag_ml_version_age_seconds", "cms_content") == 86400
+    assert value("rag_ml_fallback", "cms_content", reason="stale") is None
+    # Older than 14 days: searches use the rule, and say so.
+    assert value("rag_ml_model_in_use", "seo_intel") == 0
+    assert value("rag_ml_fallback", "seo_intel", reason="stale") == 1
+
+    # A run switched the active version off (it no longer beat the rule): a fallback, unless the
+    # owner chose the rule.
+    store = FakeStore()
+    store.add(version(1, "v1", status="activated", artifact=blob), blob)  # no longer active
+    store.add(version(2, "v2", status="fallback_to_rule"))
+    store.add(
+        replace(
+            version(3, "v1", active=True, status="activated", collection="seo_intel"),
+            artifact_sha256="0" * 64,
+        ),
+        b"not an npz",
+    )  # fails to load
+    registry = ModelRegistry(store, clock=lambda: NOW)  # type: ignore[arg-type]
+    await registry.refresh()
+    scraped = CollectorRegistry()
+    scraped.register(MlMetricsCollector(registry, clock=lambda: NOW))
+    assert value("rag_ml_fallback", "cms_content", reason="no_longer_beats_rule") == 1
+    assert value("rag_ml_fallback", "seo_intel", reason="load_failed") == 1
+    await registry.set_override("demo", "cms_content", "rule", "owner")
+    await registry.refresh()
+    assert value("rag_ml_fallback", "cms_content", reason="no_longer_beats_rule") is None

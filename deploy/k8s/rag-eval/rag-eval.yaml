@@ -17,7 +17,7 @@
 #      your activation rule: --min-recall3-gain (0.03 = +3 points of Recall@3) and --max-p95-ms (rerank p95 under
 #      400 ms), the numbers from the ML plan. "inconclusive" when some searches were not reranked. Forcing it on loads
 #      the reranker in rag-api (it stays loaded until rag-api restarts).
-#   4. --store: one rag_eval_runs row per pass in database rag (DATABASE_URL; README "ML data"), after applying any
+#   4. --store: one rag_eval_runs row per pass in database rag (DATABASE_URL; docs/ML.md "Data"), after applying any
 #      pending migration. Without the Secret the report is printed, nothing is stored, and the job fails (exit 1).
 # Candidates: each search asks for 20 chunks (4 x the largest k) to rank distinct documents, so the on-pass reranks at
 # least 20 (more with RERANKER_CANDIDATES above that). To compare other counts, add "--rerank-candidates" and the counts

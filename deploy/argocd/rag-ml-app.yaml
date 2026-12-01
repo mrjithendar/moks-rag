@@ -1,4 +1,4 @@
-# CronJob rag-ml: the training job (rag-ml image, weekly). README "ML models".
+# CronJob rag-ml: the training job (rag-ml image, weekly). docs/ML.md "Models".
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:

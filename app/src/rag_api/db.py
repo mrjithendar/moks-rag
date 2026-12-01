@@ -262,12 +262,16 @@ class EvalMetricsCollector:
       no alert)
     - rag_api_db_up: 1 when the query ran (also before the first migration), 0 when the database did
       not answer
+    - rag_ml_last_run_timestamp_seconds{status}: when the latest training run of each outcome
+      (finished, failed) ended (rag_ml_runs; docs/ML.md "Run now")
+    - rag_ml_runs_waiting: runs asked for (POST /ml/run) and not started yet
     """
 
     CONNECT_TIMEOUT_S = 3
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+        self._runs: tuple[list[tuple[str, float]], int] = ([], 0)
 
     def latest_live(self) -> list[tuple[str, float | None, float]] | None:
         """(collection, Recall@3, finished at in epoch seconds) of the latest live run per
@@ -289,6 +293,17 @@ class EvalMetricsCollector:
                     ).fetchall()
                 except errors.UndefinedTable:
                     return []
+                try:  # its own table (migration 0003): eval metrics do not wait for it
+                    ended = conn.execute(
+                        "select status, extract(epoch from max(finished_at))::float8 "
+                        "from rag_ml_runs where finished_at is not null group by status"
+                    ).fetchall()
+                    waiting = conn.execute(
+                        "select count(*) from rag_ml_runs where status = 'requested'"
+                    ).fetchone()
+                    self._runs = ([(str(st), float(t)) for st, t in ended], int(waiting[0]))
+                except errors.UndefinedTable:
+                    self._runs = ([], 0)
         except Exception:  # noqa: BLE001 - exported as rag_api_db_up 0
             return None
         return [(str(c), r, float(t)) for c, r, t in rows]
@@ -299,6 +314,8 @@ class EvalMetricsCollector:
         from prometheus_client.core import GaugeMetricFamily
 
         yield GaugeMetricFamily("rag_api_db_up", "")
+        yield GaugeMetricFamily("rag_ml_last_run_timestamp_seconds", "", labels=["status"])
+        yield GaugeMetricFamily("rag_ml_runs_waiting", "")
         for name in (
             "rag_eval_recall_at_3",
             "rag_eval_last_run_timestamp_seconds",
@@ -337,6 +354,21 @@ class EvalMetricsCollector:
         for collection, floor in sorted(self._settings.eval_recall_floors.items()):
             floors.add_metric([collection], floor)
         yield floors
+        ended, waiting = self._runs if latest is not None else ([], 0)
+        last = GaugeMetricFamily(
+            "rag_ml_last_run_timestamp_seconds",
+            "When the latest training run of each outcome ended (rag_ml_runs)",
+            labels=["status"],
+        )
+        for outcome, at in ended:
+            last.add_metric([outcome], at)
+        yield last
+        if latest is not None:
+            queued = GaugeMetricFamily(
+                "rag_ml_runs_waiting", "Training runs asked for (POST /ml/run), not started yet"
+            )
+            queued.add_metric([], waiting)
+            yield queued
 
 
 @contextlib.contextmanager

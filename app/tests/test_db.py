@@ -202,14 +202,17 @@ def test_eval_metrics_collector(pg_url: str) -> None:
         out: dict[str, Any] = {}
         for family in collector.collect():
             for sample in family.samples:
-                key = sample.name + (
-                    f"{{{sample.labels['collection']}}}" if "collection" in sample.labels else ""
-                )
+                label = sample.labels.get("collection") or sample.labels.get("status")
+                key = sample.name + (f"{{{label}}}" if label else "")
                 out[key] = sample.value
         return out
 
     collector = db.EvalMetricsCollector(settings)
-    assert scrape(collector) == {"rag_api_db_up": 1, "rag_eval_recall_at_3_floor{cms_content}": 0.8}
+    assert scrape(collector) == {
+        "rag_api_db_up": 1,
+        "rag_eval_recall_at_3_floor{cms_content}": 0.8,
+        "rag_ml_runs_waiting": 0,  # before the migration too: no table, nothing waits
+    }
 
     asyncio.run(_migrate(pg_url))
     with psycopg.connect(pg_url, autocommit=True) as conn:
@@ -227,7 +230,24 @@ def test_eval_metrics_collector(pg_url: str) -> None:
         conn.execute(
             insert, ("2026-12-03T00:00:00Z", "rerank-on", json.dumps({"all": {"recall@3": 1.0}}))
         )
+        run = (
+            "insert into rag_ml_runs (requested_by, status, finished_at) "
+            "values ('schedule', %s, %s)"
+        )
+        conn.execute(run, ("finished", "2026-12-04T00:00:00Z"))
+        conn.execute(run, ("finished", "2026-12-06T00:00:00Z"))
+        conn.execute(run, ("failed", "2026-12-05T00:00:00Z"))
+        conn.execute("insert into rag_ml_runs (requested_by) values ('moks-cms')")  # waiting
     got = scrape(collector)
+    assert (
+        got["rag_ml_last_run_timestamp_seconds{finished}"]
+        == datetime(2026, 12, 6, tzinfo=UTC).timestamp()
+    )
+    assert (
+        got["rag_ml_last_run_timestamp_seconds{failed}"]
+        == datetime(2026, 12, 5, tzinfo=UTC).timestamp()
+    )
+    assert got["rag_ml_runs_waiting"] == 1
     assert got["rag_eval_recall_at_3{cms_content}"] == 0.9  # the latest live run only
     latest = datetime(2026, 12, 2, tzinfo=UTC).timestamp()
     assert got["rag_eval_last_run_timestamp_seconds{cms_content}"] == latest
@@ -788,3 +808,92 @@ async def test_ranker_trainer_against_the_database(pg_url: str, tmp_path: Any) -
     assert held["searches"] == 29 and held["ndcg@5"] == 1.0
     assert rule["held_out"]["ndcg@5"] < 0.7 and held["sign"]["better"] == 29
     assert metrics["features"] == list(rk.FEATURES)
+
+
+async def test_training_runs_queue_and_run(
+    pg_url: str, demo_kind: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POST /ml/run's queue (ml/runs.py) and the job that serves it: one waiting request at a time,
+    a request waits while a run holds the lock, a requested run trains only its kinds, the weekly
+    run is recorded too, and a run whose runner died is marked failed by the next."""
+    from rag_api.ml import job, runs
+
+    trained: list[str] = []
+
+    async def demo(ctx: Any) -> list[dict[str, Any]]:
+        trained.append("demo")
+        return []
+
+    async def other(ctx: Any) -> list[dict[str, Any]]:
+        trained.append("other")
+        if fail:
+            raise RuntimeError("broken")
+        return []
+
+    fail = False
+    monkeypatch.setattr(job, "TRAINERS", {"demo": demo, "other": other})
+    monkeypatch.delenv("RAG_ML_TOKEN", raising=False)
+    monkeypatch.setenv("HOSTNAME", "rag-ml-requests-abc")
+
+    assert await job.run(None, pg_url, requested=True) == {
+        "idle": "no run requested",
+        "failed": [],
+    }
+    async with await psycopg.AsyncConnection.connect(pg_url, autocommit=True) as conn:
+        first, new = await runs.request(conn, "moks-cms", ["demo"])
+        again, still_new = await runs.request(conn, "rag-admin", [])
+        assert new and not still_new and again["id"] == first["id"] and again["kinds"] == ["demo"]
+        async with await psycopg.AsyncConnection.connect(pg_url, autocommit=True) as busy:
+            assert await runs.lock(busy, wait=False)  # a run in progress elsewhere
+            waiting = await job.run(None, pg_url, requested=True)
+            assert "in progress" in waiting["idle"] and trained == []
+            await runs.unlock(busy)
+
+    report = await job.run(None, pg_url, requested=True)
+    assert trained == ["demo"] and report["run"] == {"id": first["id"], "requested_by": "moks-cms"}
+    ((status, runner, summary),) = rows(
+        pg_url, f"select status, runner, summary from rag_ml_runs where id = {int(first['id'])}"
+    )
+    assert status == "finished" and runner == "rag-ml-requests-abc"
+    assert list(summary["trainers"]) == ["demo"]
+
+    weekly = await job.run(None, pg_url)  # the CronJob rag-ml: every kind, recorded as schedule
+    assert trained == ["demo", "demo", "other"] and weekly["run"]["requested_by"] == "schedule"
+
+    with psycopg.connect(pg_url, autocommit=True) as conn:  # a runner that died mid-run
+        conn.execute(
+            "insert into rag_ml_runs (requested_by, status) values ('schedule', 'running')"
+        )
+    fail = True
+    failed = await job.run(["other"], pg_url)
+    assert failed["failed"] == ["other"] and failed["orphans_marked_failed"] == 1
+    assert rows(pg_url, "select requested_by, status, error from rag_ml_runs order by id") == [
+        ("moks-cms", "finished", None),
+        ("schedule", "finished", None),
+        ("schedule", "failed", "its runner stopped before finishing"),
+        ("schedule", "failed", None),  # a trainer failed: its error is in the summary
+    ]
+
+
+def test_ml_run_endpoint(pg_url: str, fakes: dict[str, Any]) -> None:
+    admin = {"Authorization": f"Bearer {TOKENS['rag-admin']}"}
+    with build_client(make_settings(database_url=pg_url), fakes) as client:
+        for _ in range(100):
+            if client.app.state.records.migrated:
+                break
+            asyncio.run(asyncio.sleep(0.05))
+        cms = {"Authorization": f"Bearer {TOKENS['moks-cms']}"}
+        denied = client.post("/ml/run", headers=cms, json={})
+        assert denied.status_code == 403 and '"ml"' in denied.json()["detail"]
+        unknown = client.post("/ml/run", headers=admin, json={"kinds": ["nope"]})
+        assert unknown.status_code == 422 and "unknown model kinds" in unknown.json()["detail"]
+
+        queued = client.post("/ml/run", headers=admin, json={"kinds": ["router", "router"]})
+        assert queued.status_code == 202 and queued.json()["queued"] is True
+        run = queued.json()["run"]
+        assert run["status"] == "requested" and run["kinds"] == ["router"]
+        assert run["requested_by"] == "rag-admin"
+        again = client.post("/ml/run", headers=admin, json={}).json()
+        assert again["queued"] is False and again["run"]["id"] == run["id"]
+        view = client.get("/ml/models", headers=admin).json()
+        assert [r["id"] for r in view["runs"]] == [run["id"]]

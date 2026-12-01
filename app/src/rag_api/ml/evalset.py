@@ -1,8 +1,8 @@
 """What the trainers that learn from a collection's eval set share (the questions rag_api.eval asks,
 rag_api/eval_sets/<collection>.yaml): when a set counts, and how deep each question reads.
 
-A set counts only once the owner confirmed it (`status: confirmed` in the file, README "Eval sets"):
-python -m rag_api.eval_draft writes drafts (`status: draft`), and no model trains on one.
+A set counts only once the owner confirmed it (`status: confirmed` in the file; docs/ML.md "Eval
+sets"): python -m rag_api.eval_draft writes drafts (`status: draft`), and no model trains on one.
 """
 
 from __future__ import annotations

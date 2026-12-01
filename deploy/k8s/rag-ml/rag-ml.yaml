@@ -1,10 +1,10 @@
-# The training job (README "ML models"): `python -m rag_api.ml` in the rag-ml image (rag-api's image plus scikit-learn
+# The training job (docs/ML.md "Models"): `python -m rag_api.ml` in the rag-ml image (rag-api's image plus scikit-learn
 # and LightGBM). Each model kind's trainer trains per collection, evaluates the model and its rule on held-out data,
 # and stores the version in database rag (rag_ml_models); the activation rule decides what is active. rag-api loads
 # the versions it may use within ML_REFRESH_SECONDS, without a restart. Nothing is trained inside rag-api.
 #
 # Weekly, Sunday 06:17 UTC: an hour after rag-eval, so a trainer that reads the week's eval runs finds them (change
-# `schedule` as you like). Model kinds: min_dense_score, fusion_weights, router, ranker (README "ML models"). The
+# `schedule` as you like). Model kinds: min_dense_score, fusion_weights, router, ranker (docs/ML.md "Models"). The
 # first three need RAG_ML_TOKEN; the router also reads the query log and asks FAST_LLM_MODEL to label new queries; the
 # ranker reads only the database (feedback joined to the query log) and trains with LightGBM.
 # Run it now:

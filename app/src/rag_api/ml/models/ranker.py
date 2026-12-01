@@ -1,5 +1,5 @@
 """Model kind ranker: the order of a search's results, learned from relevance feedback, per
-collection (README "ML models").
+collection (docs/ML.md "Models").
 
 Rule: the order the search gave (fused, then the reranker's when it ran).
 

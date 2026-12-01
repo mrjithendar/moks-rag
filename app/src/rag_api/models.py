@@ -236,7 +236,7 @@ class QueryResponse(BaseModel):
         default_factory=dict,
         description=(
             'What decided each model-backed step: "model v3", "rule", "rule (stale model)", ... or '
-            '"request" (the request\'s own value); README "ML models"'
+            '"request" (the request\'s own value); docs/ML.md "Models"'
         ),
     )
 
@@ -289,6 +289,26 @@ class MlModelsResponse(BaseModel):
     refreshed_at: str | None = None
     error: str | None = None
     stale_after_days: int
+    runs: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="The latest training runs, newest first: the weekly ones and those asked for "
+        'with POST /ml/run (docs/ML.md "Run now")',
+    )
+
+
+class MlRunRequest(BaseModel):
+    """Ask for a training run now (POST /ml/run)."""
+
+    kinds: list[str] = Field(
+        default_factory=list, description="The model kinds to train; empty = every kind"
+    )
+
+
+class MlRunResponse(BaseModel):
+    run: dict[str, Any] = Field(description="The rag_ml_runs row: status requested until it starts")
+    queued: bool = Field(
+        description="False when a request was already waiting: that one is returned, unchanged"
+    )
 
 
 # --- OpenAI-compatible schemas for Open WebUI ---
@@ -385,7 +405,7 @@ class CollectionsStatusResponse(BaseModel):
 
 
 class EvalDraftRequest(BaseModel):
-    """Draft eval-set questions with the fast model (POST /eval/draft, README "Eval sets")."""
+    """Draft eval-set questions with the fast model (POST /eval/draft, docs/ML.md "Eval sets")."""
 
     collection: CollectionName
     kind: Literal["answerable", "no-answer"]
