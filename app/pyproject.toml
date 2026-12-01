@@ -38,7 +38,7 @@ e2e = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-rag_api = ["playground/static/*"]
+rag_api = ["playground/static/*", "eval_sets/*.yaml", "rerank_reference.json"]
 
 [tool.ruff]
 target-version = "py311"

@@ -4,19 +4,28 @@ The model and the gate come from moks-seo-agent (app/reranker.py, PR #31):
 cross-encoder/ms-marco-MiniLM-L6-v2 at revision 233902d, its int8 ONNX export, baked into the image
 at RERANKER_DIR with a pinned sha256 (Dockerfile). CPU only, ONNX Runtime. seo-agent measured +2.4
 to +4.7 Recall@3 on its blog eval set; p95 on GitHub's Linux ARM runners was 2.9 s at 1 thread for
-~10-20 candidates, so measure on mk4 (rag_api_stage_duration_seconds{stage= "rerank"}) before
-switching it on.
+~10-20 candidates, so measure here before switching it on: rag_api.eval --compare-rerank (CronJob
+rag-eval) reports both, and rag_api.rerank_check checks the int8 file against the fp32 model on the
+CPU it runs on (README "Retrieval evaluation").
 
 Search never fails because of the reranker: off, model missing, at its concurrency limit, past its
 deadline or failing, the search keeps the fused order and says why (QueryResponse.reranker).
+
+The deployment's switch (RERANKER_ENABLED) decides for every search; a service with "eval" in its
+access rule may force it on or off for one search (POST /query `rerank`), which is how the
+evaluation compares both on the same pod and index.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import platform
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +81,18 @@ class CrossEncoderReranker:
         return [float(x) for x in np.asarray(out).reshape(len(passages), -1)[:, 0]]
 
 
+@dataclass(frozen=True)
+class Reranked:
+    """One search's reranking: the chunks it returns, what happened, and, when the model ran, how
+    many fused results it read and how long the search waited for it (from the start of the
+    computation; loading the model on first use is not counted)."""
+
+    chunks: list[RetrievedChunk]
+    outcome: str  # applied | off | unavailable | busy | timeout | error
+    seconds: float | None = None
+    candidates: int = 0
+
+
 class RerankGate:
     """Applies the reranker to one search, or says why it did not. The model loads on first use; a
     failed load is remembered until restart. A rerank's slot is freed when its computation ends, not
@@ -91,14 +112,50 @@ class RerankGate:
         self.running = 0
 
     @property
-    def enabled(self) -> bool:
-        return self._settings.reranker_enabled and bool(self._settings.reranker_dir)
+    def available(self) -> bool:
+        """The image has a model to load (RERANKER_DIR)."""
+        return bool(self._settings.reranker_dir)
 
-    def candidates(self, top_k: int) -> int:
-        """How many fused results a search should fetch for the reranker to read."""
-        if not self.enabled:
+    @property
+    def enabled(self) -> bool:
+        """The deployment's switch: every search is reranked."""
+        return self._settings.reranker_enabled and self.available
+
+    def wanted(self, force: bool | None = None) -> bool:
+        """Whether a search should be reranked: the deployment's switch, or `force` (one search's
+        POST /query `rerank`: True = on, False = off) when given."""
+        return self.enabled if force is None else (force and self.available)
+
+    def candidates(
+        self, top_k: int, *, force: bool | None = None, candidates: int | None = None
+    ) -> int:
+        """How many fused results a search should fetch for the reranker to read: `candidates` (one
+        search's), else RERANKER_CANDIDATES, else top_k (it only reorders them)."""
+        if not self.wanted(force):
             return top_k
-        return max(top_k, self._settings.reranker_candidates or top_k)
+        return max(top_k, candidates or self._settings.reranker_candidates or top_k)
+
+    @property
+    def model_name(self) -> str | None:
+        if self._model is not None:
+            return str(self._model.name)
+        return f"onnx:{Path(self._settings.reranker_dir).name}" if self.available else None
+
+    def status(self) -> dict[str, Any]:
+        """The switch, the model and its limits as configured (GET /admin/reranker)."""
+        s = self._settings
+        return {
+            "enabled": self.enabled,
+            "available": self.available,
+            "model": self.model_name,
+            "loaded": self._model is not None,
+            "load_error": self.load_error,
+            "running": self.running,
+            "candidates": s.reranker_candidates,
+            "timeout_ms": s.reranker_timeout_ms,
+            "max_concurrent": s.reranker_max_concurrent,
+            "threads": s.reranker_threads,
+        }
 
     async def _load(self) -> Any:
         if self._model is not None or self.load_error is not None:
@@ -129,25 +186,32 @@ class RerankGate:
             )
 
     async def rerank(
-        self, query: str, chunks: list[RetrievedChunk], top_k: int
-    ) -> tuple[list[RetrievedChunk], str]:
-        outcome, result = await self._rerank(query, chunks, top_k)
-        metrics.RERANKS.labels(outcome=outcome).inc()
-        return result, outcome
+        self,
+        query: str,
+        chunks: list[RetrievedChunk],
+        top_k: int,
+        *,
+        force: bool | None = None,
+    ) -> Reranked:
+        result = await self._rerank(query, chunks, top_k, force)
+        metrics.RERANKS.labels(outcome=result.outcome).inc()
+        return result
 
     async def _rerank(
-        self, query: str, chunks: list[RetrievedChunk], top_k: int
-    ) -> tuple[str, list[RetrievedChunk]]:
-        if not self.enabled:
-            return "off", chunks[:top_k]
+        self, query: str, chunks: list[RetrievedChunk], top_k: int, force: bool | None
+    ) -> Reranked:
+        if force and not self.available:
+            return Reranked(chunks[:top_k], "unavailable")
+        if not self.wanted(force):
+            return Reranked(chunks[:top_k], "off")
         if not chunks:
-            return "applied", []
+            return Reranked([], "applied")
         model = await self._load()
         if model is None:
-            return "unavailable", chunks[:top_k]
+            return Reranked(chunks[:top_k], "unavailable")
         limit = self._settings.reranker_max_concurrent
         if limit is not None and self.running >= limit:
-            return "busy", chunks[:top_k]
+            return Reranked(chunks[:top_k], "busy")
         self.running += 1
         started = time.perf_counter()
         task = asyncio.ensure_future(
@@ -160,14 +224,80 @@ class RerankGate:
                 asyncio.shield(task), timeout_ms / 1000 if timeout_ms else None
             )
         except TimeoutError:
-            return "timeout", chunks[:top_k]
+            return Reranked(chunks[:top_k], "timeout", time.perf_counter() - started, len(chunks))
         except Exception:  # noqa: BLE001
-            return "error", chunks[:top_k]
+            return Reranked(chunks[:top_k], "error", time.perf_counter() - started, len(chunks))
+        waited = time.perf_counter() - started
         if len(scores) != len(chunks):
-            return "error", chunks[:top_k]
+            return Reranked(chunks[:top_k], "error", waited, len(chunks))
         order = sorted(range(len(chunks)), key=lambda i: -scores[i])
         ranked = [
             chunks[i].model_copy(update={"rerank_score": round(scores[i], 6)})
             for i in order[:top_k]
         ]
-        return "applied", ranked
+        return Reranked(ranked, "applied", waited, len(chunks))
+
+
+# --- where it runs -------------------------------------------------------------------------------
+
+# CPU features that decide how fast int8 matrix products run: x86 VNNI/AMX (without them ONNX
+# Runtime falls back to slower AVX2 int8 kernels), Arm dot-product and int8 matrix multiply.
+INT8_FEATURES = frozenset(
+    {
+        "avx2",
+        "avx512f",
+        "avx512_vnni",
+        "avx_vnni",
+        "amx_int8",
+        "asimddp",
+        "i8mm",
+        "sve",
+    }
+)
+
+
+def _cpu_features(cpuinfo: str) -> list[str] | None:
+    for line in cpuinfo.splitlines():
+        name, _, value = line.partition(":")
+        if name.strip().lower() in ("flags", "features"):
+            return sorted(INT8_FEATURES & set(value.split()))
+    return None
+
+
+def _cgroup_cpu_limit(root: Path) -> float | None:
+    """The container's CPU limit in CPUs (cgroup v2 cpu.max, else v1 CFS quota); None = no limit."""
+    try:
+        quota, period = (root / "cpu.max").read_text().split()[:2]
+        return None if quota == "max" else round(int(quota) / int(period), 3)
+    except (OSError, ValueError):
+        pass
+    try:
+        quota_us = int((root / "cpu" / "cpu.cfs_quota_us").read_text())
+        period_us = int((root / "cpu" / "cpu.cfs_period_us").read_text())
+        return None if quota_us <= 0 else round(quota_us / period_us, 3)
+    except (OSError, ValueError):
+        return None
+
+
+def host_info(
+    cpuinfo_path: Path = Path("/proc/cpuinfo"), cgroup_root: Path = Path("/sys/fs/cgroup")
+) -> dict[str, Any]:
+    """What decides the reranker's speed where this process runs, read from the kernel (nothing is
+    measured): CPU architecture, its int8 features, the container's CPU limit, and the CPUs the node
+    has. With RERANKER_THREADS empty, ONNX Runtime picks its thread count from the CPUs it detects
+    on the node, which can be more than the container's limit."""
+    try:
+        features = _cpu_features(cpuinfo_path.read_text(errors="replace"))
+    except OSError:
+        features = None
+    try:
+        ort_version: str | None = metadata.version("onnxruntime")
+    except metadata.PackageNotFoundError:
+        ort_version = None
+    return {
+        "arch": platform.machine(),
+        "node_cpus": os.cpu_count(),
+        "cpu_limit": _cgroup_cpu_limit(cgroup_root),
+        "int8_cpu_features": features,
+        "onnxruntime": ort_version,
+    }

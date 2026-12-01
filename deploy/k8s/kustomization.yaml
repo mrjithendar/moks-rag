@@ -16,5 +16,6 @@ resources:
   - open-webui
   - qdrant
   - repo-index
+  - rag-eval
   # Never commit plaintext secrets. After generating a SealedSecret or configuring External Secrets Operator from the
   # *.template files in this directory, put the generated file in namespace/ and list it in namespace/kustomization.yaml.

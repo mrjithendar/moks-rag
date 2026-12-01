@@ -4,7 +4,8 @@ name: Build and Deploy rag-api
 #                  and the playground's JavaScript tests (node --test). The live docling-serve tests
 #                  (tests/integration) skip: CI cannot reach the cluster.
 # image-check    → pull requests: build the image for both architectures (nothing pushed) next to the tests, so a broken
-#                  Dockerfile or a model download whose sha256 no longer matches fails before merge instead of after it.
+#                  Dockerfile or a model download whose sha256 no longer matches fails before merge instead of after it;
+#                  then run the reranker model check (rag_api.rerank_check) in each image on its own architecture.
 # build-and-push → pushes to main (and manual runs on main), after `test`: build each architecture natively
 #                  (ubuntu-24.04-arm, ubuntu-24.04) and push ghcr.io/<owner>/moks-rag-api:<sha>-arm64 and <sha>-amd64.
 # publish        → after both: join them into ghcr.io/<owner>/moks-rag-api:<sha> and :latest (one tag, both
@@ -14,8 +15,9 @@ name: Build and Deploy rag-api
 #
 # Both architectures while the stack runs on both clusters: mk4 (Hetzner) nodes are arm64, the Contabo k3s nodes amd64.
 # The reranker's ONNX file (RERANKER_FILE in app/Dockerfile) is the same on both: "arm64" in its name is the export's
-# quantization recipe, not a CPU the file needs. Layers are cached in the GitHub Actions cache, one scope per
-# architecture (written by main, read by pull requests).
+# quantization recipe, not a CPU the file needs (at the pinned revision it is byte for byte the avx512 and avx512_vnni
+# exports too). Layers are cached in the GitHub Actions cache, one scope per architecture (written by main, read by
+# pull requests).
 
 on:
   push:
@@ -106,8 +108,18 @@ jobs:
           file: ./app/Dockerfile
           platforms: linux/${{ matrix.arch }}
           push: false
+          load: true
+          tags: moks-rag-api:check-${{ matrix.arch }}
           # One cache per architecture: a shared scope would make the two builds overwrite each other's cache.
           cache-from: type=gha,scope=rag-api-${{ matrix.arch }}
+
+      # The baked int8 reranker against the fp32 model's scores (src/rag_api/rerank_reference.json), in the image, on
+      # this architecture's CPU: the same file runs on arm64 (mk4) and amd64 (Contabo), with different int8 kernels.
+      # The runner's CPU is not the cluster's: the rag-eval job runs the same check there (--check-model).
+      - name: Check the reranker model on ${{ matrix.arch }}
+        env:
+          IMAGE: moks-rag-api:check-${{ matrix.arch }}
+        run: docker run --rm --network none "$IMAGE" python -m rag_api.rerank_check
 
   # Once per architecture, each natively on a runner of that architecture (never emulated): mk4 (Hetzner) nodes are
   # arm64, the Contabo k3s nodes amd64, and an image without a node's architecture fails there to pull ("not found").

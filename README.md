@@ -42,11 +42,15 @@ moks-rag/
 │   │   ├── docling.py     # docling-serve async conversion
 │   │   ├── llm.py         # LiteLLM, streams checked before answering
 │   │   ├── prompts.py     # fixed system prompt, documents as data in the user turn
-│   │   ├── rerank.py      # optional int8 cross-encoder (off)
+│   │   ├── rerank.py      # optional int8 cross-encoder (off), switchable per search for the eval
+│   │   ├── rerank_check.py        # python -m rag_api.rerank_check: int8 file vs fp32 scores on this CPU
+│   │   ├── rerank_reference.json  # the fp32 scores it compares with (scripts/rerank_reference.py)
 │   │   ├── metrics.py     # Prometheus
 │   │   ├── repo_index.py  # python -m rag_api.repo_index (CronJob repo-index)
 │   │   ├── playground/    # Docling Playground: API, conversion jobs, web page (static/)
-│   │   └── eval.py        # python -m rag_api.eval
+│   │   ├── eval.py        # python -m rag_api.eval (CronJob rag-eval)
+│   │   └── eval_sets/     # question sets shipped in the image (cms_content.yaml)
+│   ├── scripts/           # rerank_reference.py (by hand, when the reranker model changes)
 │   ├── tests/             # unit and API tests; e2e/ (browser), frontend/ (node), integration/ (live docling)
 │   ├── Dockerfile
 │   ├── pyproject.toml
@@ -63,6 +67,7 @@ moks-rag/
 │   │   ├── open-webui/          # open-webui.yaml + routing.yaml (/chat)
 │   │   ├── qdrant/              # Qdrant's routing.yaml (/qdrant); Qdrant itself is the Helm chart in moks-rag-qdrant
 │   │   ├── repo-index/          # what to index from GitHub + the nightly CronJob
+│   │   ├── rag-eval/            # the retrieval evaluation CronJob (suspended: started by hand)
 │   │   ├── rag-secrets.sealed-secret.yaml.template
 │   │   └── rag-secrets.external-secret.yaml.template
 │   ├── k8s-contabo/
@@ -73,7 +78,7 @@ moks-rag/
 │       ├── project.yaml
 │       ├── check_apps.py                # CI: every object of deploy/k8s in exactly one Application
 │       ├── namespace-app.yaml, bge-m3-app.yaml, docling-serve-app.yaml, litellm-app.yaml,
-│       │   rag-api-app.yaml, repo-index-app.yaml, open-webui-app.yaml
+│       │   rag-api-app.yaml, repo-index-app.yaml, rag-eval-app.yaml, open-webui-app.yaml
 │       ├── qdrant-app.yaml
 │       ├── qdrant-values.yaml
 │       └── qdrant-values-contabo.yaml  # local-path instead of hcloud-volumes
@@ -165,8 +170,9 @@ control plane is rebuilt.
 Pushing changes under `deploy/argocd/**` to `main` (or triggering `Deploy ArgoCD Applications` via `workflow_dispatch`) validates and applies `project.yaml` and every `deploy/argocd/*-app.yaml`, refreshes ArgoCD, and checks `Synced`/`Healthy` status.
 
 Each component is its own Application: `moks-rag-namespace` (the namespace and its mesh policies), `moks-rag-bge-m3`,
-`moks-rag-docling-serve`, `moks-rag-litellm`, `moks-rag-api`, `moks-rag-repo-index`, `moks-rag-open-webui` and
-`moks-rag-qdrant` (the Helm chart plus `deploy/k8s/qdrant`, its route). They replaced the single `moks-rag-stack`: the
+`moks-rag-docling-serve`, `moks-rag-litellm`, `moks-rag-api`, `moks-rag-repo-index`, `moks-rag-eval` (the
+retrieval evaluation, [below](#retrieval-evaluation)), `moks-rag-open-webui` and `moks-rag-qdrant` (the Helm chart plus
+`deploy/k8s/qdrant`, its route). They replaced the single `moks-rag-stack`: the
 workflow deletes that one first, after removing its finalizer, so nothing it ran is deleted and the new Applications
 adopt the running objects. The delete needs the rule in `ci-rbac.yaml` that allows deleting `moks-rag-stack` (and no
 other Application): run **Contabo k3s CI access** once after this change reaches `main`, then this workflow. mk4 keeps its
@@ -646,9 +652,10 @@ Each repository logs a `repo_index_repo` line (files, indexed, unchanged, reject
 | `POST /ingest` | write on `collection` | JSON or multipart (`file` via docling-serve). **`doc_id` is required**: sending the same `doc_id` again replaces the document. The answer has `unchanged: true` when the stored version was identical (nothing embedded or written). A chunk too long for bge-m3's context is refused with 422 instead of being embedded from its start only. A file docling-serve does not convert completely (a page it cannot parse, a document timeout) is refused with 422 too: nothing is indexed and a stored version stays. |
 | `DELETE /documents/{doc_id}?collection=…` | write | **`collection` is required** (`all` = every collection the caller may write). `doc_id` may contain `/`. Also `DELETE /documents?doc_id=…&collection=…`. |
 | `POST /documents/list` | read | `{collection, filters}` → `{doc_ids}`: every stored doc_id, or those whose metadata matches every filter exactly (a syncing caller finds what it no longer has). |
-| `POST /query` | read | Each source has `score` (rank fusion: orders one answer only), **`dense_score`** (cosine similarity, comparable across queries) and `rerank_score` when the reranker ran. `min_dense_score` drops chunks below a cosine floor. `filters` match payload fields exactly (not `text` or `document*`; the first filter on a field indexes it). `model` must be `DEFAULT_LLM_MODEL` or `FAST_LLM_MODEL`. |
+| `POST /query` | read | Each source has `score` (rank fusion: orders one answer only), **`dense_score`** (cosine similarity, comparable across queries) and `rerank_score` when the reranker ran. `min_dense_score` drops chunks below a cosine floor. `filters` match payload fields exactly (not `text` or `document*`; the first filter on a field indexes it). `model` must be `DEFAULT_LLM_MODEL` or `FAST_LLM_MODEL`. `rerank`: `default` (the deployment's `RERANKER_ENABLED`), `off` (any reader), `on` (needs `"eval"`); `rerank_candidates` (needs `"eval"`) overrides `RERANKER_CANDIDATES` for the search. The answer says `reranker` (applied, off, unavailable, busy, timeout, error), `rerank_candidates` (how many it read) and `timings_ms` (`embed_query`, `search`, and `rerank` when the model ran). |
 | `GET /v1/models`, `POST /v1/chat/completions` | read on the model's collection | OpenAI-compatible, for Open WebUI. Follow-ups are rewritten into a standalone search query with `FAST_LLM_MODEL` (`CONDENSE_FOLLOWUPS`). Open WebUI's background tasks (title, tags, follow-ups: messages starting `### Task:`) skip retrieval and use `FAST_LLM_MODEL`. |
 | `GET /admin/collections`, `POST /admin/collections/{name}/rebuild`, `…/promote`, `DELETE /admin/physical/{name}` | admin | [Index versions](#index-versions). |
+| `GET /admin/reranker` | `"eval"` or admin | The reranker's switch, model (loaded, load error) and limits, and where rag-api runs: CPU architecture, int8 CPU features, container CPU limit, the node's CPUs ([Retrieval evaluation](#retrieval-evaluation)). |
 
 Prompts: the system prompt is fixed per model; retrieved chunks go in the user turn inside `<documents><document doc_id=… title=… section=… url=…>` (`url` when the document's metadata has an `https://` one) and the system prompt says they are data, not instructions (retrieved text can come from third-party pages, e.g. `seo_intel`).
 
@@ -656,7 +663,7 @@ Errors name the dependency that failed: `503` unreachable, `504` too slow, `429`
 
 ## Access: per-service tokens
 
-Every caller can get its own token, limited by the access policy in `deploy/k8s/rag-api/rag-api.yaml` (ConfigMap `rag-api-access`): `moks-cms` writes `cms_content`; `moks-seo-agent` writes `seo_intel` and reads `cms_content`; `moks-sre-agent` writes `sre_knowledge`; `repo-indexer` writes `github_repos`; `rag-playground` signs in to the Docling Playground and writes `github_repos`; `open-webui` reads everything; `rag-admin` may use `/admin/*`. With its own token, a caller's logs and metrics carry the token's service, whatever `X-Service-Name` says.
+Every caller can get its own token, limited by the access policy in `deploy/k8s/rag-api/rag-api.yaml` (ConfigMap `rag-api-access`): `moks-cms` writes `cms_content`; `moks-seo-agent` writes `seo_intel` and reads `cms_content`; `moks-sre-agent` writes `sre_knowledge`; `repo-indexer` writes `github_repos`; `rag-playground` signs in to the Docling Playground and writes `github_repos`; `open-webui` reads everything; `rag-eval` (the evaluation job) reads everything and has `"eval"`: it may force the reranker on or off per search and read `GET /admin/reranker`; `rag-admin` may use `/admin/*` (admin implies `"eval"`). With its own token, a caller's logs and metrics carry the token's service, whatever `X-Service-Name` says.
 
 The 0.1.0 shared `RAG_BEARER_TOKEN` keeps full access while `RAG_SHARED_TOKEN_ENABLED` is `"true"`, so nothing breaks during the move. To move one caller (no code change in the caller: each one already reads its token from its own Secret):
 
@@ -667,6 +674,7 @@ scripts/issue-service-token.sh moks-sre-agent   # Secret moks-sre/moks-rag-clien
 scripts/issue-service-token.sh open-webui       # rag-secrets OPEN_WEBUI_RAG_TOKEN
 scripts/issue-service-token.sh repo-indexer     # Secret rag/repo-indexer-rag (RAG_BEARER_TOKEN), for CronJob repo-index
 scripts/issue-service-token.sh rag-playground   # Secret rag/rag-playground-token (key token), to sign in to the Docling Playground
+scripts/issue-service-token.sh rag-eval         # Secret rag/rag-eval-rag (RAG_EVAL_TOKEN), for CronJob rag-eval
 ```
 
 Then restart the caller it names and check rag-api's log lines show `"auth": "service-token"` for it. When no request uses `"auth": "shared-token"` any more, set `RAG_SHARED_TOKEN_ENABLED` to `"false"` in `deploy/k8s/rag-api/rag-api.yaml`. Open WebUI keeps its connection key in its database once it was saved in Admin → Settings → Connections; then paste the new token there too.
@@ -701,7 +709,7 @@ All of these are empty in `deploy/k8s/rag-api/rag-api.yaml`, which means **no li
 | `DOCLING_TIMEOUT_SECONDS` | one file conversion in docling-serve (rag-api polls its async API, so no single HTTP request waits for the whole conversion) |
 | `MAX_HISTORY_MESSAGES` | earlier chat messages forwarded to the model |
 | `DEFAULT_MIN_DENSE_SCORE` | cosine floor for chat retrieval (requests can send `min_dense_score`) |
-| `RERANKER_ENABLED`, `RERANKER_CANDIDATES`, `RERANKER_TIMEOUT_MS`, `RERANKER_MAX_CONCURRENT`, `RERANKER_THREADS` | the optional cross-encoder (`cross-encoder/ms-marco-MiniLM-L6-v2` int8, baked into the image, same model and pins as moks-seo-agent). Off; measure `rag_api_stage_duration_seconds{stage="rerank"}` on mk4 and the eval below before switching it on. |
+| `RERANKER_ENABLED`, `RERANKER_CANDIDATES`, `RERANKER_TIMEOUT_MS`, `RERANKER_MAX_CONCURRENT`, `RERANKER_THREADS` | the optional cross-encoder (`cross-encoder/ms-marco-MiniLM-L6-v2` int8, baked into the image, same model and pins as moks-seo-agent). Off; switch it on only when CronJob rag-eval's verdict passes ([Retrieval evaluation](#retrieval-evaluation)), measured with the values you will deploy. rag-api's CPU limit is 2 for it. With `RERANKER_THREADS` empty, ONNX Runtime picks its thread count from the node's CPUs, which can be more than the container's limit (`GET /admin/reranker` shows both). |
 
 ## Observability
 
@@ -716,18 +724,100 @@ rag-api serves Prometheus metrics on `:9464` (`METRICS_PORT`), never routed by t
 | `rag_api_ingests_total{outcome}`, `rag_api_ingest_chunks_total`, `rag_api_ingests_in_progress`, `rag_api_ingests_waiting`, `rag_api_ingests_waiting_for_document` | the write path |
 | `rag_api_upstream_errors_total{dependency,kind}` | failed calls to bge-m3, qdrant, docling-serve, litellm |
 | `rag_api_collection_info{collection,physical,mode}` | which physical collection each alias serves |
+| `rag_api_reranks_total{outcome}` | reranker outcomes per search (applied, off, unavailable, busy, timeout, error) |
+
+The stage histogram has a bucket boundary at 0.4 s, the reranker's activation limit, so whether live reranks stay under
+400 ms is read exactly rather than interpolated. In Prometheus (job `rag-api`), once the reranker runs:
+
+```promql
+# share of reranks that took 400 ms or less over the last day (the p95 is under 400 ms when this is >= 0.95)
+sum(increase(rag_api_stage_duration_seconds_bucket{stage="rerank", le="0.4"}[1d]))
+  / sum(increase(rag_api_stage_duration_seconds_count{stage="rerank"}[1d]))
+# p95 estimate (interpolated within a bucket)
+histogram_quantile(0.95, sum by (le) (rate(rag_api_stage_duration_seconds_bucket{stage="rerank"}[1d])))
+```
 
 ## Retrieval evaluation
 
-`python -m rag_api.eval` asks a running rag-api (`POST /query`, `include_answer: false`, so no LLM cost) a question set and reports Recall@k, MRR, per type/tag, misses, and what no-answer questions got back (with `dense_score`, to calibrate `min_dense_score`). moks-seo-agent's 95-question blog set works as is for `cms_content`:
+`python -m rag_api.eval` asks a running rag-api a question set (`POST /query` with `include_answer: false`, so no LLM
+cost) and reports Recall@k, MRR, per type and tag, misses, what no-answer questions got back (with `dense_score`, to
+calibrate `min_dense_score`), and the server-side time of each step. Question sets shipped in the image
+(`app/src/rag_api/eval_sets/`): **`cms_content`**, moks-seo-agent's 95-question blog set (11 no-answer), copied from
+moks-cms (`seo-agent/app/data/rag_eval.yaml` at e390cba, the file's header says how); copy it again when it changes
+there. Run it before and after any retrieval change (chunking, reranker, floor) and compare.
+
+### The reranker: measure, then decide
+
+The reranker is switched on only when it is better by enough and fast enough, measured here: **+3 points of Recall@3
+and a rerank p95 under 400 ms**. CronJob `rag-eval` (`deploy/k8s/rag-eval/rag-eval.yaml`, Application
+`moks-rag-eval`) measures both on rag-api as it runs, with no restart: every question with the reranker off, then
+forced on for those searches only (`"rerank": "on"`, allowed to its token by `"eval"`), one question at a time. Each
+on-pass gets a verdict: **pass**, **fail**, or **inconclusive** when some searches were not reranked (timeout, busy,
+unavailable). The CronJob is suspended: it runs only when you start it.
+
+Once, before the first run:
+
+```bash
+scripts/issue-service-token.sh rag-eval      # Secret rag/rag-eval-rag; restarts rag-api
+```
+
+and check that `cms_content` holds the posts (otherwise every recall is 0): Qdrant's UI (`/qdrant/dashboard`,
+collection `cms_content__v2`, points), or `GET /admin/collections` with the rag-admin token. If it is empty: moks-cms
+Admin → Integrations → Hybrid RAG → Reindex all posts.
+
+**Run it:** Argo CD → Application `moks-rag-eval` → CronJob `rag-eval` → ⋮ → **Create Job**, then the job's pod →
+Logs. Or:
+
+```bash
+kubectl -n rag create job --from=cronjob/rag-eval rag-eval-$(date +%s)
+kubectl -n rag logs -f job/<that name>
+```
+
+The log ends with one line per pass and the verdicts; the JSON report is above them:
+
+| Key | What |
+| --- | --- |
+| `model_check` | the int8 model against fp32 on the eval pod's CPU (below) |
+| `server_before`, `server_after` | `GET /admin/reranker`: rag-api's switch, model (loaded, load error), limits, and its node (architecture, int8 CPU features, CPU limit) |
+| `passes[]` | per pass: Recall@k, MRR, per type/tag, no-answer, misses; `latency_ms` (`client`, `embed_query`, `search`, `rerank`: p50, p95, max, nearest rank); `reranker` (outcomes, candidates read) |
+| `compare{}` | per on-pass vs off: Recall@k gain in points, MRR, questions improved and worsened, `rerank_p95_ms`, `verdict` |
+
+**Measure what you will deploy.** A forced search uses the server's other reranker settings (`RERANKER_THREADS`,
+`RERANKER_TIMEOUT_MS`, `RERANKER_MAX_CONCURRENT`, the CPU limit, now 2): set them first. An on-pass reranks
+max(top_k, candidates); each search asks for 20 chunks (4 × the largest k, to rank distinct documents), so it reranks
+20, or `RERANKER_CANDIDATES` if larger. To compare counts, add `--rerank-candidates` and the counts to the CronJob's
+`args`; for counts under 20 lower `--top-k` too (the report notes a pass that read more than it asked for). With 95
+searches, the p95 is the 5th-slowest. The questions run one at a time beside rag-api's usual traffic: concurrent
+searches would queue for the reranker. Forcing the reranker on loads the model in rag-api even while it is switched
+off, and it stays loaded until rag-api restarts (memory not measured yet: `kubectl -n rag top pod -l app=rag-api`
+before and after).
+
+**When it passes:** set `RERANKER_ENABLED: "true"` and the values it was measured with in
+`deploy/k8s/rag-api/rag-api.yaml`, then watch the live share under 400 ms ([Observability](#observability)).
+
+**amd64.** The image bakes `onnx/model_qint8_arm64.onnx`; at the pinned revision that file is byte for byte the
+repository's `model_qint8_avx512.onnx` and `model_qint8_avx512_vnni.onnx` too (same sha256), one signed-int8 export
+that ONNX Runtime runs on both architectures with different int8 kernels. `python -m rag_api.rerank_check` scores fixed
+cases (`rerank_reference.json`) and compares them with the fp32 export's scores: the same best passage, the same order
+for passages at least 1 logit apart, no score more than 1.0 off (at most 0.43 when the reference was written, on an
+Apple M-series Mac, arm64, onnxruntime 1.32.0). CI runs it in the image on both architectures (on GitHub's runners,
+not the cluster's CPUs); rag-eval runs it on the cluster (`--check-model`). Its `host.int8_cpu_features` shows which
+int8 instructions the node has (`avx512_vnni`, `avx_vnni`, `amx_int8`; with `avx2` alone ONNX Runtime uses slower
+kernels). The eval pod and rag-api can land on different nodes: `server_after.host` is rag-api's. When the model in
+`app/Dockerfile` changes, run `python scripts/rerank_reference.py` (it downloads the model) and commit the new
+reference.
+
+### By hand
 
 ```bash
 kubectl -n rag port-forward svc/rag-api 8000:8000 &
-RAG_EVAL_TOKEN=... python -m rag_api.eval --collection cms_content \
-  --questions ../moks-seo-agent/app/data/rag_eval.yaml --doc-id-template 'blog:{slug}' --k 1 3 5 --json report.json
+RAG_EVAL_TOKEN=... python -m rag_api.eval --questions cms_content --k 1 3 5 --json report.json
+RAG_EVAL_TOKEN=... python -m rag_api.eval --questions cms_content --compare-rerank \
+  --min-recall3-gain 0.03 --max-p95-ms 400          # needs a token with "eval"
 ```
 
-Run it before and after a retrieval change (chunking, reranker, floor) and compare.
+`--questions` also takes a file (`--doc-id-template 'blog:{slug}'` for one with `slugs`); `python -m rag_api.eval -h`
+lists every option.
 
 ## Upgrading to 0.2.0
 

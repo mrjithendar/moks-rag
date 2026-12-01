@@ -68,10 +68,22 @@ class Principal:
     shared_token: bool = False
     playground: bool = False
     repos: tuple[str, ...] = ()  # playground repository globs; empty = every connected repository
+    evaluate: bool = False  # AccessRule.eval: per-request retrieval switches, GET /admin/reranker
 
     @property
     def can_playground(self) -> bool:
         return self.playground or self.admin
+
+    @property
+    def can_evaluate(self) -> bool:
+        return self.evaluate or self.admin
+
+    def require_evaluate(self, what: str) -> None:
+        if not self.can_evaluate:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Service '{self.service}' may not {what}: its access rule has no \"eval\"",
+            )
 
     @property
     def service_name(self) -> str:
@@ -199,6 +211,7 @@ class TokenRegistry:
             admin=rule.admin,
             playground=rule.playground,
             repos=tuple(rule.repos),
+            evaluate=rule.eval,
         )
 
 

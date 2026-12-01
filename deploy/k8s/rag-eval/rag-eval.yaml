@@ -1,0 +1,103 @@
+# The retrieval evaluation (README "Retrieval evaluation"): rag-api's image running `python -m rag_api.eval` against
+# rag-api with its own token (service rag-eval: reads every collection; "eval" lets it force the reranker on or off per
+# search). Only POST /query with include_answer=false: nothing is spent on an LLM. It never talks to Qdrant directly.
+#
+# SUSPENDED: it runs only when started by hand. `schedule` is never used while `suspend` is true; the next phase of the
+# ML plan gives it the schedule you choose and stores its reports in PostgreSQL. Until then the report is the pod's log.
+#   Argo CD UI: Application moks-rag-eval > CronJob rag-eval > ... > Create Job, then the job's pod > Logs
+#   or: kubectl -n rag create job --from=cronjob/rag-eval rag-eval-$(date +%s)
+#
+# What a run does:
+#   1. --check-model: the image's int8 reranker against the fp32 model's scores, on this pod's CPU (rag_api.rerank_check;
+#      the report's model_check says the architecture and its int8 CPU features).
+#   2. --compare-rerank: every question of the cms_content set (moks-seo-agent's 95, bundled in the image) with the
+#      reranker off, then on, one at a time, on rag-api as it runs. The report has Recall@1/3/5, MRR, the questions
+#      that moved, and the server-side rerank time (p50/p95/max).
+#   3. The verdict against your activation rule: --min-recall3-gain (0.03 = +3 points of Recall@3) and --max-p95-ms
+#      (rerank p95 under 400 ms), the numbers from the ML plan. "inconclusive" when some searches were not reranked.
+# Candidates: each search asks for 20 chunks (4 x the largest k) to rank distinct documents, so the on-pass reranks at
+# least 20 (more with RERANKER_CANDIDATES above that). To compare other counts, add "--rerank-candidates" and the counts
+# to `args`; for counts under 20 also lower "--top-k" (a pass reranks max(top-k, candidates)). The report's
+# reranker.candidates says how many each pass actually read.
+# The cms_content collection must hold the posts (moks-cms Admin > Integrations > Hybrid RAG > Reindex all posts),
+# otherwise every recall is 0.
+#
+# The token: scripts/issue-service-token.sh rag-eval (Secret rag/rag-eval-rag). Optional only so that a run without it
+# fails at once ("set RAG_EVAL_TOKEN") instead of a pod waiting for the Secret.
+# No resources set (like repo-index; Gatekeeper only warns): the model check loads the reranker in this pod too.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rag-eval
+  namespace: rag
+  labels:
+    app: rag-eval
+    app.kubernetes.io/part-of: rag
+automountServiceAccountToken: false
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: rag-eval
+  namespace: rag
+  labels:
+    app: rag-eval
+    app.kubernetes.io/part-of: rag
+spec:
+  suspend: true
+  schedule: "@weekly" # not used while suspended
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app: rag-eval
+            app.kubernetes.io/part-of: rag
+        spec:
+          serviceAccountName: rag-eval
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: rag-eval
+              image: ghcr.io/mrjithendar/moks-rag-api:latest
+              imagePullPolicy: IfNotPresent
+              command: ["python", "-m", "rag_api.eval"]
+              args:
+                - --url=http://rag-api.rag.svc.cluster.local:8000
+                - --questions=cms_content
+                - --k
+                - "1"
+                - "3"
+                - "5"
+                - --check-model
+                - --compare-rerank
+                - --min-recall3-gain=0.03
+                - --max-p95-ms=400
+              env:
+                - name: RAG_EVAL_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: rag-eval-rag
+                      key: RAG_EVAL_TOKEN
+                      optional: true
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {}

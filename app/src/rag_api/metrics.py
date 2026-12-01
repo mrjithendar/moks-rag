@@ -18,7 +18,10 @@ from rag_api.logs import emit
 
 logger = logging.getLogger("rag_api.metrics")
 
-_LATENCY_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300)
+# 0.4 is the reranker's activation limit (p95 < 400 ms): with a bucket boundary there, the share of
+# reranks at or under 400 ms is read exactly (README "Observability") instead of interpolated
+# between 0.25 and 0.5.
+_LATENCY_BUCKETS = (0.01, 0.025, 0.05, 0.1, 0.25, 0.4, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300)
 
 HTTP_REQUESTS = Counter(
     "rag_api_http_requests_total",

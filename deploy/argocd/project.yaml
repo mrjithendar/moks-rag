@@ -33,6 +33,10 @@ spec:
       kind: StatefulSet
     - group: batch
       kind: CronJob
+    # Jobs: Argo CD's "Create Job" action on a CronJob (rag-eval, repo-index) makes one, and Argo CD only creates kinds
+    # this project permits. Nothing in Git declares a Job.
+    - group: batch
+      kind: Job
     - group: networking.k8s.io
       kind: NetworkPolicy
     - group: policy
