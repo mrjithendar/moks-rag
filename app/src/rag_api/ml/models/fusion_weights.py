@@ -27,7 +27,7 @@ closest to plain RRF.
 Held out: leave-one-out, each question ranked with the pair chosen on the other questions. The model
 beats the rule when, held out, it finds more questions in the top 3 than plain RRF by more than
 chance (McNemar's exact test, one-sided, p < 0.05, on the questions only one of the two finds there)
-and its MRR is not lower. Needs the eval-set rule of ml/evalset.py (40 questions, 6 no-answer).
+and its MRR is not lower. Needs a confirmed eval set (ml/evalset.py: 40 questions, 6 no-answer).
 
 Stored: the two weights (npz), dense then sparse. Weights 1 and 1 are served as plain RRF.
 """
@@ -49,7 +49,7 @@ import numpy as np
 from rag_api.config import COLLECTIONS
 from rag_api.eval import SETS_DIR, Question, load_questions
 from rag_api.ml.artifacts import pack
-from rag_api.ml.evalset import TOP_K, is_no_answer, too_small
+from rag_api.ml.evalset import TOP_K, is_no_answer, unusable
 from rag_api.ml.job import JobContext, register_trainer
 from rag_api.ml.kinds import Kind, register_kind
 from rag_api.ml.train import register
@@ -312,10 +312,10 @@ async def train_collection(ctx: JobContext, collection: str, path: Path | None) 
 
     if path is None:
         return await not_yet(f"no eval set for {collection} yet (rag_api/eval_sets)")
-    questions, _ = load_questions(path, None)
-    small = too_small(questions)
-    if small:
-        return await not_yet(small, n=len(questions))
+    questions, data = load_questions(path, None)
+    problem = unusable(questions, data)
+    if problem:
+        return await not_yet(problem, n=len(questions))
     if ctx.rag is None:
         raise RuntimeError("RAG_ML_TOKEN is not set: scripts/issue-service-token.sh rag-ml")
     asked = await collect(ctx.rag, collection, questions)

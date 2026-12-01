@@ -352,6 +352,43 @@ class CollectionsStatusResponse(BaseModel):
     physical_collections: list[str]
 
 
+class EvalDraftRequest(BaseModel):
+    """Draft eval-set questions with the fast model (POST /eval/draft, README "Eval sets")."""
+
+    collection: CollectionName
+    kind: Literal["answerable", "no-answer"]
+    doc_id: str | None = Field(
+        default=None, min_length=1, description="answerable: the document to draft from"
+    )
+    pick: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "answerable: which chunk of it: the chunks in order from sha256(doc_id) modulo their "
+            "count, `pick` further on"
+        ),
+    )
+    count: int = Field(default=1, ge=1, le=20, description="How many questions to draft")
+
+
+class DraftedQuestion(BaseModel):
+    question: str
+    type: str = Field(description="concept, how-to, exact-term, troubleshooting or no-answer")
+
+
+class EvalDraftResponse(BaseModel):
+    collection: CollectionName
+    kind: str
+    model: str = Field(description="The model that drafted them (FAST_LLM_MODEL)")
+    questions: list[DraftedQuestion]
+    doc_id: str | None = None
+    chunk_index: int | None = Field(default=None, description="answerable: the chunk drafted from")
+    chunk_count: int | None = None
+    documents: int | None = Field(
+        default=None, description="no-answer: how many doc_ids the model was shown"
+    )
+
+
 class RerankerStatusResponse(BaseModel):
     reranker: dict[str, Any] = Field(
         description="The switch, the model (loaded or not, load error) and its configured limits"

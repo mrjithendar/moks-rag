@@ -19,8 +19,9 @@ automountServiceAccountToken: false
 #                   converts into github_repos ("playground": true; add "repos": ["owner/glob*"] to limit what it
 #                   sees). rag-admin and the shared token may sign in too.
 #   open-webui      reads every collection (the four virtual models)
-#   rag-eval        the evaluation job (CronJob rag-eval, deploy/k8s/rag-eval): reads every collection; "eval" lets it
-#                   force the reranker on or off per search and read GET /admin/reranker (README "Retrieval evaluation")
+#   rag-eval        the evaluation jobs (CronJobs rag-eval, rag-eval-draft, deploy/k8s/rag-eval): reads every
+#                   collection; "eval" lets it force the reranker on or off per search, read GET /admin/reranker and
+#                   draft eval questions (POST /eval/draft; README "Retrieval evaluation", "Eval sets")
 #   rag-ml          the training job (CronJob rag-ml, deploy/k8s/rag-ml): reads every collection to embed or run eval
 #                   questions ("eval": the same per-search switches, plus fusion_weights and the fusion lists); it
 #                   writes models to the database, not here

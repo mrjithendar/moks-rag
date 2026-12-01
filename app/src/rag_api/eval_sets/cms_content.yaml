@@ -1,14 +1,17 @@
 # The cms_content evaluation set for `python -m rag_api.eval --questions cms_content` (CronJob rag-eval).
 #
 # A copy of mrjithendar/moks-cms seo-agent/app/data/rag_eval.yaml at commit e390cba (2026-11-26), unchanged below the
-# two keys added here (collection, doc_id_template): moks-cms indexes a post as "<post collection>:<slug>"
+# keys added here (collection, doc_id_template, status): moks-cms indexes a post as "<post collection>:<slug>"
 # (src/lib/rag/sync.ts ragDocId), so `slugs` become "blog:<slug>". The image needs the file, hence the copy. moks-cms's
 # file stays the one to edit: when it changes, copy it here again and note the commit.
 # moks-rag ignores `anchors` (it ranks documents, not sections) and `version`.
+# `status: confirmed` (the third key added here) lets models train on it (README "Eval sets"): the questions were
+# written by hand in moks-cms. Add it again when you copy the file again.
 #
 # ---- moks-cms's file, from here on ----
 collection: cms_content
 doc_id_template: "blog:{slug}"
+status: confirmed
 # Retrieval evaluation set for Ask the Blog / search_articles / vector_search (docs/seo/RAG.md "Evaluation").
 #
 # Each question was written from the published articles in sites/jithendar.com/content/blog (then services/www/content/blog; 2026-11-10, 37 articles).

@@ -64,8 +64,8 @@ def test_calibration_and_held_out_evaluation() -> None:
     assert at_082["answers_lost"] == 1 and at_082["no_answer_rejected"] == 3
 
 
-def eval_set(path: Path, answerable: int, no_answer: int) -> Path:
-    lines = ["collection: cms_content", "questions:"]
+def eval_set(path: Path, answerable: int, no_answer: int, status: str = "confirmed") -> Path:
+    lines = ["collection: cms_content", f"status: {status}", "questions:"]
     lines += [f"  - {{id: a{i}, question: q{i}, expected: [doc{i}]}}" for i in range(answerable)]
     lines += [f"  - {{id: n{i}, question: none{i}, type: no-answer}}" for i in range(no_answer)]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -124,6 +124,12 @@ async def test_trainer_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     eval_set(tmp_path / "cms_content.yaml", answerable=30, no_answer=6)
     await mds.train_collection(ctx, "cms_content", tmp_path / "cms_content.yaml")
     assert registered[0]["collecting_data"] and "needs 40 and 6" in registered[0]["notes"]
+
+    # A draft nobody confirmed (python -m rag_api.eval_draft) trains nothing, however big.
+    registered.clear()
+    eval_set(tmp_path / "cms_content.yaml", answerable=40, no_answer=6, status="draft")
+    await mds.train_collection(ctx, "cms_content", tmp_path / "cms_content.yaml")
+    assert registered[0]["collecting_data"] and "the eval set is draft" in registered[0]["notes"]
 
     registered.clear()
     eval_set(tmp_path / "cms_content.yaml", answerable=40, no_answer=6)
