@@ -21,6 +21,7 @@ import logging
 import re
 import time
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from fastapi import Depends, HTTPException, Request, status
@@ -36,12 +37,42 @@ _REQUEST_ID = re.compile(r"^[A-Za-z0-9._:\-]{1,128}$")
 _SERVICE_NAME = re.compile(r"^[A-Za-z0-9._\-]{1,64}$")
 
 
+# Kubernetes probes these every few seconds. Each answered probe would otherwise write three lines
+# (uvicorn's access line, http_request, and httpx's line for the Qdrant call /ready makes), which
+# buried every real request in the pod log. A probe that fails still writes readiness_failed, the
+# access line and http_request. Probes are still counted in rag_api_http_requests_total.
+PROBE_PATHS = frozenset({"/health", "/ready"})
+_QUIET = ContextVar("rag_api_quiet_probe", default=False)
+
+
+class _QuietProbeFilter(logging.Filter):
+    """Drops INFO-and-below records written while a probe that has not failed is being answered."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not (_QUIET.get() and record.levelno <= logging.INFO)
+
+
+_QUIET_PROBE_FILTER = _QuietProbeFilter()
+
+
 def configure_logging(level: str = "INFO") -> None:
     """Configure root logger for structured output suitable for Loki/Alloy scraping."""
     logging.basicConfig(
         level=getattr(logging, level.upper(), logging.INFO),
         format="%(message)s",
     )
+    # uvicorn writes its access line from send(), inside the request's task, so it sees _QUIET.
+    # httpx2 (httpx's successor, installed through fastapi) too, for a client that moves to it.
+    for name in ("uvicorn.access", "httpx", "httpx2"):
+        logging.getLogger(name).addFilter(_QUIET_PROBE_FILTER)  # no-op if already added
+
+
+def _is_probe(scope: Scope) -> bool:
+    path = scope.get("path", "")
+    root = scope.get("root_path", "")
+    if root and path.startswith(root + "/"):
+        path = path[len(root) :]
+    return scope["method"] == "GET" and path in PROBE_PATHS
 
 
 def log_event(event: str, **fields: object) -> None:
@@ -302,6 +333,8 @@ class AccessLogMiddleware:
         started = time.perf_counter()
         status_code = 500
         logged = False
+        probe = _is_probe(scope)
+        quiet = _QUIET.set(probe)
 
         def finish() -> None:
             nonlocal logged
@@ -315,6 +348,8 @@ class AccessLogMiddleware:
                 route=route_path, method=scope["method"], status=str(status_code)
             ).inc()
             metrics.HTTP_DURATION.labels(route=route_path, method=scope["method"]).observe(duration)
+            if probe and status_code < 400:
+                return
             log_event(
                 "http_request",
                 request_id=request_id,
@@ -330,6 +365,8 @@ class AccessLogMiddleware:
             nonlocal status_code
             if message["type"] == "http.response.start":
                 status_code = message["status"]
+                if status_code >= 400:
+                    _QUIET.set(False)  # a failing probe keeps uvicorn's access line
                 message.setdefault("headers", [])
                 message["headers"] = [
                     *message["headers"],
@@ -343,3 +380,4 @@ class AccessLogMiddleware:
             await self.app(scope, receive, send_wrapper)
         finally:
             finish()
+            _QUIET.reset(quiet)

@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from prometheus_client import REGISTRY
 
 from rag_api.docling import DoclingClient
 from rag_api.errors import UpstreamError
@@ -54,6 +55,83 @@ def test_ready_hides_dependency_details(client: TestClient, fakes: dict[str, Any
     resp = client.get("/ready")
     assert resp.status_code == 503
     assert resp.json() == {"detail": "Qdrant unavailable"}
+
+
+def _like_uvicorn(app: Any) -> Any:
+    """Writes uvicorn's access line the way uvicorn does: from send(), inside the request's task."""
+    access = logging.getLogger("uvicorn.access")
+
+    async def wrapped(scope: Any, receive: Any, send: Any) -> None:
+        async def logging_send(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                access.info(
+                    '%s - "%s %s HTTP/%s" %d',
+                    "127.0.0.6:52861",
+                    scope["method"],
+                    scope["path"],
+                    "1.1",
+                    message["status"],
+                )
+            await send(message)
+
+        await app(scope, receive, logging_send)
+
+    return wrapped
+
+
+_PROBE_LOGGERS = ("uvicorn.access", "httpx", "rag_api.access")
+
+
+def _probe_log(
+    settings: Any, fakes: dict[str, Any], caplog: Any, healthcheck: Any
+) -> list[logging.LogRecord]:
+    """Answers /health and /ready, Qdrant's check logging its call like httpx does."""
+    httpx_log = logging.getLogger("httpx")
+
+    async def check() -> bool:
+        httpx_log.info('HTTP Request: GET http://qdrant:6333/collections "HTTP/1.1 200 OK"')
+        return await healthcheck()
+
+    fakes["qdrant"].healthcheck = check
+    caplog.set_level(logging.INFO)
+    with TestClient(_like_uvicorn(build_client(settings, fakes).app)) as client:
+        client.get("/health")
+        client.get("/ready")
+    return [r for r in caplog.records if r.name in _PROBE_LOGGERS]
+
+
+def _probe_count(route: str, status: str) -> float:
+    labels = {"route": route, "method": "GET", "status": status}
+    return REGISTRY.get_sample_value("rag_api_http_requests_total", labels) or 0.0
+
+
+def test_answered_probes_stay_out_of_the_log(
+    settings: Any, fakes: dict[str, Any], caplog: Any
+) -> None:
+    before = _probe_count("/ready", "200")
+    records = _probe_log(settings, fakes, caplog, fakes["qdrant"].healthcheck)
+    assert records == []
+    assert _probe_count("/ready", "200") == before + 1  # still counted
+    # Outside a probe, httpx and uvicorn lines are kept.
+    caplog.clear()
+    logging.getLogger("httpx").info("HTTP Request: POST http://bge-m3/embed")
+    logging.getLogger("uvicorn.access").info("127.0.0.6:1 - GET /v1/models")
+    assert [r.name for r in caplog.records if r.name in _PROBE_LOGGERS] == [
+        "httpx",
+        "uvicorn.access",
+    ]
+
+
+def test_failed_probe_is_logged(settings: Any, fakes: dict[str, Any], caplog: Any) -> None:
+    async def broken() -> bool:
+        raise RuntimeError("connection refused")
+
+    records = _probe_log(settings, fakes, caplog, broken)
+    events = [json.loads(r.message) for r in records if r.name == "rag_api.access"]
+    assert [e["event"] for e in events] == ["readiness_failed", "http_request"]
+    assert events[1]["path"] == "/ready" and events[1]["status_code"] == 503
+    access = [r.getMessage() for r in records if r.name == "uvicorn.access"]
+    assert access == ['127.0.0.6:52861 - "GET /ready HTTP/1.1" 503']
 
 
 def test_root_redirects_to_docs(client: TestClient) -> None:
