@@ -91,6 +91,7 @@ logger = logging.getLogger("rag_api.main")
 _FILTER_KEY = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 FUSION = "fusion_weights"  # the model kind that weighs dense against sparse in rank fusion
 ROUTER = "router"  # the model kind that picks the collection of an "auto" search
+RANKER = "ranker"  # the model kind that orders a search's results, learned from feedback
 
 
 def weights_list(weights: tuple[float, float] | None) -> list[float] | None:
@@ -111,6 +112,8 @@ class Retrieval:
     route: dict[str, Any] | None = None  # "auto": the router's choice
     searched: list[dict[str, Any]] | None = None  # "auto": per collection searched
     router_from: str | None = None  # "auto": QueryResponse.ml["router"]
+    ranker_from: str | None = None  # QueryResponse.ml["ranker"] (one collection)
+    positions: list[int] | None = None  # each chunk's place before the ranker (1 = first)
 
 
 def _extract_answer_and_usage(
@@ -395,15 +398,72 @@ def create_app(
         reranked = await gate.rerank(query, hybrid.chunks, top_k, force=rerank)
         if reranked.seconds is not None:
             timings["rerank"] = round(reranked.seconds * 1000, 2)
+        chunks, positions, ranker_from = order_results(
+            request, principal, collection, query, reranked.chunks, timings
+        )
         metrics.RETRIEVALS.labels(
             service=principal.metrics_service, collection=collection, endpoint=endpoint
         ).inc()
-        if not reranked.chunks:
+        if not chunks:
             metrics.ZERO_HITS.labels(service=principal.metrics_service, collection=collection).inc()
-        decisions = {FUSION: fusion_from, "fusion_weights_used": weights_list(hybrid.weights)}
+        decisions = {
+            FUSION: fusion_from,
+            "fusion_weights_used": weights_list(hybrid.weights),
+            RANKER: ranker_from,
+        }
         return Retrieval(
-            reranked.chunks, reranked, timings, decisions, hybrid=hybrid, fusion_from=fusion_from
+            chunks,
+            reranked,
+            timings,
+            decisions,
+            hybrid=hybrid,
+            fusion_from=fusion_from,
+            ranker_from=ranker_from,
+            positions=positions,
         )
+
+    def order_results(
+        request: Request,
+        principal: Principal,
+        collection: str,
+        query: str,
+        chunks: list[RetrievedChunk],
+        timings: dict[str, float],
+    ) -> tuple[list[RetrievedChunk], list[int], str]:
+        """The ranker model's order of a search's results, else theirs (the rule). Returns the
+        chunks, each one's place before (1 = first) and what decided. A ranker that fails is the
+        rule, said and counted."""
+        positions = list(range(1, len(chunks) + 1))
+        ranker, ranker_from = ml_choice(request, RANKER, collection, None, rule=None)
+        if ranker is None or len(chunks) < 2:
+            return chunks, positions, ranker_from
+        started = time.perf_counter()
+        results = [
+            {
+                "doc_id": c.doc_id,
+                "chunk_index": c.metadata.get("chunk_index"),
+                "score": c.score,
+                "dense_score": c.dense_score,
+                "rerank_score": c.rerank_score,
+            }
+            for c in chunks
+        ]
+        try:
+            order, scores = ranker.order(query, results)
+        except Exception as exc:  # noqa: BLE001 - a model never fails a search
+            metrics.ML_FALLBACKS.labels(kind=RANKER, collection=collection).inc()
+            log_event(
+                "ml_fallback",
+                request_id=principal.request_id,
+                kind=RANKER,
+                collection=collection,
+                decided_by=ranker_from,
+                reason=f"{type(exc).__name__}: {exc}"[:300],
+            )
+            return chunks, positions, "rule (model failed)"
+        timings["ranker"] = round((time.perf_counter() - started) * 1000, 2)
+        ranked = [chunks[i].model_copy(update={"ranker_score": round(scores[i], 6)}) for i in order]
+        return ranked, [i + 1 for i in order], ranker_from
 
     def route_query(
         request: Request, principal: Principal, readable: list[str], dense: list[float], route: str
@@ -595,6 +655,9 @@ def create_app(
                         "score": c.score,
                         "dense_score": c.dense_score,
                         "rerank_score": c.rerank_score,
+                        "ranker_score": c.ranker_score,
+                        # its place before the ranker: what the ranker's features read
+                        "position": found.positions[rank - 1] if found.positions else rank,
                         "collection": c.collection,
                     }
                     for rank, c in enumerate(found.chunks, start=1)
@@ -1004,7 +1067,11 @@ def create_app(
                 fusion_weights=payload.fusion_weights,
                 fusion_lists=payload.include_fusion_lists,
             )
-            ml = {"min_dense_score": floor_source, FUSION: found.fusion_from}
+            ml = {
+                "min_dense_score": floor_source,
+                FUSION: found.fusion_from,
+                RANKER: found.ranker_from or "rule",
+            }
         sources, reranked, timings = found.chunks, found.reranked, found.timings
         hybrid = found.hybrid
 

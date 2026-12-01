@@ -5,8 +5,10 @@ docling-serve and LiteLLM.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import math
+import os
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
@@ -180,6 +182,18 @@ class FakeLiteLLMClient:
         )
         self.streams.append(stream)
         return stream
+
+
+def require_ml(module: str) -> Any:
+    """scikit-learn or LightGBM, the rag-ml image's extra `ml`. Skips the test when it is not
+    installed or does not load (LightGBM on a Mac without libomp), unless RAG_TEST_ML_REQUIRED is
+    set (CI): then it fails."""
+    try:
+        return importlib.import_module(module)
+    except (ImportError, OSError) as exc:
+        if os.environ.get("RAG_TEST_ML_REQUIRED"):
+            raise
+        pytest.skip(f"{module} unavailable here ({type(exc).__name__}): pip install -e '.[ml]'")
 
 
 def make_settings(**overrides: Any) -> Settings:
