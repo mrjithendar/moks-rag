@@ -74,7 +74,12 @@ class ListDocumentsResponse(BaseModel):
 class QueryRequest(BaseModel):
     """Hybrid search + grounded LLM generation request."""
 
-    collection: CollectionName
+    collection: CollectionName | Literal["auto"] = Field(
+        description=(
+            'A collection, or "auto": the query router picks one when it is confident, otherwise '
+            "every collection you may read is searched, merged by dense score"
+        )
+    )
     query: str = Field(min_length=1)
     top_k: int = Field(default=6, ge=1, le=50)
     min_dense_score: float | None = Field(
@@ -133,6 +138,13 @@ class QueryRequest(BaseModel):
             'Also return the dense and sparse candidate lists that were fused (needs "eval")'
         ),
     )
+    route: Literal["default", "all"] | CollectionName = Field(
+        default="default",
+        description=(
+            '"auto" only: default = the router or its rule; all = every readable collection (the '
+            'rule) or one collection, whatever the router says (needs "eval")'
+        ),
+    )
 
 
 class RetrievedChunk(BaseModel):
@@ -149,6 +161,7 @@ class RetrievedChunk(BaseModel):
     rerank_score: float | None = Field(
         default=None, description="Cross-encoder relevance logit, when the reranker ran"
     )
+    collection: str | None = Field(default=None, description="The collection it came from")
     text: str
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -165,7 +178,7 @@ class QueryResponse(BaseModel):
     """Grounded RAG response with ranked source citations."""
 
     query: str
-    collection: CollectionName
+    collection: CollectionName | Literal["auto"]
     model: str
     answer: str | None
     sources: list[RetrievedChunk]
@@ -193,6 +206,22 @@ class QueryResponse(BaseModel):
     fusion_weights: list[float] | None = Field(
         default=None,
         description="The [dense, sparse] weights of this search's rank fusion (None = plain RRF)",
+    )
+    collections: list[str] | None = Field(
+        default=None, description='"auto": the collections searched, in the order searched'
+    )
+    route: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            '"auto": the router\'s choice: `to` (the one collection searched, or null), `best` and '
+            "`probability` (its likeliest collection), `threshold` (its confidence for routing)"
+        ),
+    )
+    searched: list[dict[str, Any]] | None = Field(
+        default=None,
+        description=(
+            '"auto": per collection searched, its hits, floor and fusion, and what decided them'
+        ),
     )
     fusion_lists: dict[str, list[FusionCandidate]] | None = Field(
         default=None,
@@ -369,6 +398,31 @@ class EvalDraftRequest(BaseModel):
         ),
     )
     count: int = Field(default=1, ge=1, le=20, description="How many questions to draft")
+
+
+class EvalEmbedRequest(BaseModel):
+    """Texts to embed as queries (POST /eval/embed): the router's trainer."""
+
+    texts: list[str] = Field(min_length=1, max_length=64)
+
+
+class EvalEmbedResponse(BaseModel):
+    model: str
+    dimension: int
+    vectors: list[list[float]] = Field(
+        description="Dense bge-m3 vectors, as searches embed their queries"
+    )
+
+
+class RouteLabelsRequest(BaseModel):
+    """Queries for the fast model to label with the collection that answers them."""
+
+    queries: list[str] = Field(min_length=1, max_length=50)
+
+
+class RouteLabelsResponse(BaseModel):
+    model: str
+    labels: list[str] = Field(description='One per query, in order: a collection or "none"')
 
 
 class DraftedQuestion(BaseModel):

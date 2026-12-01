@@ -95,10 +95,11 @@ class AccessRule(BaseModel):
     playground: bool = False
     repos: list[str] = Field(default_factory=list)
     # May switch retrieval steps per request to measure them (POST /query `rerank: "on"`,
-    # `rerank_candidates`, `fusion_weights`, `include_fusion_lists`), read GET /admin/reranker and
-    # draft eval questions (POST /eval/draft, an LLM call); admin implies it. For the evaluation and
-    # training jobs (CronJobs rag-eval, rag-eval-draft, rag-ml): forcing the reranker on, or
-    # drafting, spends CPU or tokens the owner did not switch on for everyone.
+    # `rerank_candidates`, `fusion_weights`, `include_fusion_lists`, `route`), read GET
+    # /admin/reranker, draft eval questions and label queries (POST /eval/draft and
+    # /eval/route-labels, LLM calls) and embed texts (POST /eval/embed); admin implies it. For
+    # the evaluation and training jobs (CronJobs rag-eval, rag-eval-draft, rag-ml): forcing the
+    # reranker on, drafting or labelling spends CPU or tokens nobody switched on for everyone.
     eval: bool = False
     # May read the model registry (GET /ml/models) and set a model's override (PUT
     # /ml/models/{kind}): moks-cms's ML card. Admin implies it; it gives no index admin endpoint.

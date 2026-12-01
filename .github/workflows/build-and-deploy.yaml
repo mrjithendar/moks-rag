@@ -79,8 +79,9 @@ jobs:
           cache-dependency-path: app/pyproject.toml
 
       - name: Install dependencies
+        # ml: scikit-learn and LightGBM, the rag-ml image's extra, so the trainers' tests run here.
         run: |
-          pip install --quiet -e ".[dev,e2e]"
+          pip install --quiet -e ".[dev,e2e,ml]"
           playwright install --with-deps chromium
 
       - name: Ruff lint and format check
