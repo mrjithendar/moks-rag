@@ -21,6 +21,7 @@ on:
     paths:
       - "deploy/argocd/**"
       - "deploy/k8s/**"
+      - "deploy/k8s-contabo/**"
       - ".github/workflows/deploy-argocd-apps.yaml"
   workflow_dispatch:
     inputs:
@@ -62,7 +63,14 @@ jobs:
           EOF
 
       - name: Render Kustomize stack
-        run: kubectl kustomize deploy/k8s > /dev/null
+        run: |
+          set -euo pipefail
+          kubectl kustomize deploy/k8s > /dev/null
+          # What Contabo runs (moks-rag-stack): no Hetzner StorageClass may be left in it.
+          kubectl kustomize deploy/k8s-contabo > "$RUNNER_TEMP/contabo.yaml"
+          if grep -n 'hcloud-volumes' "$RUNNER_TEMP/contabo.yaml"; then
+            echo '::error::deploy/k8s-contabo still asks for hcloud-volumes, which the Contabo cluster does not have'; exit 1
+          fi
 
   deploy:
     name: Apply ArgoCD Apps to Contabo k3s

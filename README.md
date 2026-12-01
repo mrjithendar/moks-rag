@@ -1,6 +1,6 @@
 # `moks-rag` — Hybrid RAG Platform for Hetzner k3s
 
-Production, CPU-only Hybrid RAG platform deployed in the `rag` namespace on Hetzner k3s (ARM64 CAX nodes) for `jithendar.com`, managed via GitHub Actions, ArgoCD, and Istio (`STRICT` mTLS).
+Production, CPU-only Hybrid RAG platform deployed in the `rag` namespace for `jithendar.com`, on the Contabo k3s cluster (amd64) and, until it is retired, mk4 on Hetzner k3s (arm64 CAX nodes), managed via GitHub Actions, ArgoCD, and Istio (`STRICT` mTLS).
 
 ## Architecture
 
@@ -8,7 +8,7 @@ All components run in the `rag` namespace and communicate over internal Kubernet
 
 | Component | Image / Chart | Internal Endpoint | Purpose |
 | --- | --- | --- | --- |
-| `bge-m3` | `ollama/ollama:0.40.16` (`bge-m3:567m`) | `http://bge-m3.rag.svc.cluster.local:8001` (and `:11434`) | 1024-dim dense embeddings on ARM64 CPU (migrated from `embeddings` namespace) |
+| `bge-m3` | `ollama/ollama:0.40.16` (`bge-m3:567m`) | `http://bge-m3.rag.svc.cluster.local:8001` (and `:11434`) | 1024-dim dense embeddings on CPU (amd64 or arm64; migrated from `embeddings` namespace) |
 | `qdrant` | Helm `qdrant/qdrant` chart `1.20.2` (ArgoCD multi-source) | `http://qdrant.rag.svc.cluster.local:6333` | Vector store (`15Gi` PVC; 3 aliases over versioned dense+sparse collections, see [Index versions](#index-versions)) |
 | `docling-serve` | `ghcr.io/docling-project/docling-serve-cpu` 1.39.0, pinned by digest | `http://docling-serve.rag.svc.cluster.local:5001` | Document parsing (PDF/DOCX/HTML -> Markdown via its async API, 2–4Gi RAM); Web UI at `jithendar.com/docling` behind the gateway's login |
 | `litellm` | `ghcr.io/berriai/litellm` 1.112.0.dev2, pinned by digest | `http://litellm.rag.svc.cluster.local:4000/v1` | OpenAI-compatible proxy: `claude-sonnet-5-5` & `claude-haiku-5-5` (rag-api), `cms-claude-sonnet-latest`, `ops-claude-haiku-latest` (jithendar.com's gateway, moks-cms D-109) and UI-added models, all database models (PostgreSQL `litellm` on the shared CloudNativePG cluster); counters and model-change broadcast on the shared Valkey (database 8); Admin UI at `jithendar.com/llm/ui` |
@@ -64,12 +64,14 @@ moks-rag/
 │   │   ├── repo-index.yaml      # what to index from GitHub + the nightly CronJob
 │   │   ├── rag-secrets.sealed-secret.yaml.template
 │   │   └── rag-secrets.external-secret.yaml.template
+│   ├── k8s-contabo/                     # deploy/k8s with Contabo's StorageClass (local-path); what moks-rag-stack syncs
 │   └── argocd/                          # ArgoCD AppProject + Applications + Qdrant Helm values
 │       ├── ci-rbac.yaml
 │       ├── project.yaml
 │       ├── rag-stack-app.yaml
 │       ├── qdrant-app.yaml
-│       └── qdrant-values.yaml
+│       ├── qdrant-values.yaml
+│       └── qdrant-values-contabo.yaml  # local-path instead of hcloud-volumes
 ├── scripts/
 │   └── issue-service-token.sh           # give one caller its own token (README "Access")
 └── .github/workflows/
@@ -172,7 +174,7 @@ kubectl -n argocd get applications moks-rag-qdrant moks-rag-stack
 kubectl -n rag get pods,svc,pvc -w
 ```
 
-*(First boot note: `bge-m3`'s `fetch-model` initContainer downloads the 1.16 GB `bge-m3:567m` weights once onto its `5Gi` `hcloud-volumes` PVC and verifies the pinned SHA-256 digest.)*
+*(First boot note: `bge-m3`'s `fetch-model` initContainer downloads the 1.16 GB `bge-m3:567m` weights once onto its `10Gi` PVC (`local-path` on Contabo through `deploy/k8s-contabo`, `hcloud-volumes` on mk4) and verifies the pinned SHA-256 digest.)*
 
 ### 4. Migrate `bge-m3` from `embeddings` Namespace & Clean Up
 
@@ -742,6 +744,6 @@ The sample documents (`tests/fixtures/documents`: text, scanned and complex-tabl
 The tests run a real `QdrantStore` on qdrant-client's in-memory mode (no server). In-memory Qdrant ignores payload indexes, so index behaviour is only exercised on the cluster.
 
 Pushing changes under `app/**` to `main` triggers `.github/workflows/build-and-deploy.yaml`:
-1. Runs `ruff` and `pytest` on `app/`; on pull requests also builds the image (amd64, not pushed).
-2. Builds and pushes a multi-arch (`linux/arm64,linux/amd64`) image to `ghcr.io/<owner>/moks-rag-api:<sha>`.
+1. Runs `ruff` and `pytest` on `app/`; on pull requests also builds the image for arm64 and amd64 (not pushed).
+2. Builds each architecture natively (`ubuntu-24.04-arm`, `ubuntu-24.04`), pushes `<sha>-arm64` and `<sha>-amd64`, then joins them into one multi-arch tag `ghcr.io/<owner>/moks-rag-api:<sha>` (and `:latest`) and checks it holds both.
 3. Updates `newTag` in `deploy/k8s/kustomization.yaml` and commits back to `main` (`[skip ci]`), triggering ArgoCD auto-sync.

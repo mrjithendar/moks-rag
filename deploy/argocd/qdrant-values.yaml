@@ -90,7 +90,7 @@ persistence:
   accessModes:
     - ReadWriteOnce
   size: 15Gi
-  # Portable Hetzner CSI block volume; change to `local-path` if you prefer node-local storage.
+  # Portable Hetzner CSI block volume (mk4). Contabo has no hcloud-volumes: qdrant-values-contabo.yaml sets local-path.
   storageClassName: hcloud-volumes
 
 resources:

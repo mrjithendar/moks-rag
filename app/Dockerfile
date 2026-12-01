@@ -15,7 +15,9 @@ RUN pip install --upgrade pip && \
 # The optional reranker (src/rag_api/rerank.py, off until RERANKER_ENABLED=true): the same model and pins as
 # moks-seo-agent's (Dockerfile there): cross-encoder/ms-marco-MiniLM-L6-v2 (Apache-2.0) at a pinned revision,
 # its int8 ONNX export (23 MB), and its tokenizer.json, both checked by sha256 so the image is reproducible and
-# pods never download anything at start-up.
+# pods never download anything at start-up. The same file on amd64 and arm64 (CI builds both): "arm64" in its name is
+# the export's quantization recipe, not a CPU the file needs; ONNX Runtime runs it on either. Its latency was measured
+# on arm64 only: measure on amd64 nodes before switching the reranker on there.
 ARG RERANKER_REPO=cross-encoder/ms-marco-MiniLM-L6-v2
 ARG RERANKER_REV=233902d25c440f23af6f7d6e94d2946bac0bee0a
 ARG RERANKER_FILE=onnx/model_qint8_arm64.onnx

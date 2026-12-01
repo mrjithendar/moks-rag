@@ -3,15 +3,18 @@ name: Build and Deploy rag-api
 # test           → every run: ruff (lint + format), pytest (the playground's browser tests included, in Chromium)
 #                  and the playground's JavaScript tests (node --test). The live docling-serve tests
 #                  (tests/integration) skip: CI cannot reach the cluster.
-# image-check    → pull requests: build the image (nothing pushed) next to the tests, so a broken Dockerfile or a model
-#                  download whose sha256 no longer matches fails before merge instead of after it.
-# build-and-push → pushes to main (and manual runs on main), after `test`: push ghcr.io/<owner>/moks-rag-api:<sha>
-#                  and :latest.
+# image-check    → pull requests: build the image for both architectures (nothing pushed) next to the tests, so a broken
+#                  Dockerfile or a model download whose sha256 no longer matches fails before merge instead of after it.
+# build-and-push → pushes to main (and manual runs on main), after `test`: build each architecture natively
+#                  (ubuntu-24.04-arm, ubuntu-24.04) and push ghcr.io/<owner>/moks-rag-api:<sha>-arm64 and <sha>-amd64.
+# publish        → after both: join them into ghcr.io/<owner>/moks-rag-api:<sha> and :latest (one tag, both
+#                  architectures) and check that each holds linux/amd64 and linux/arm64.
 # update-manifests → then commit the new tag to deploy/k8s/kustomization.yaml; Argo CD (moks-rag-stack) rolls it out.
 #
-# arm64 only, built natively on GitHub's arm64 runner: the cluster's nodes are arm64 and the image bakes in the
-# reranker's arm64-quantised ONNX file (RERANKER_FILE in app/Dockerfile). Layers are cached in the GitHub Actions
-# cache (written by main, read by pull requests).
+# Both architectures while the stack runs on both clusters: mk4 (Hetzner) nodes are arm64, the Contabo k3s nodes amd64.
+# The reranker's ONNX file (RERANKER_FILE in app/Dockerfile) is the same on both: "arm64" in its name is the export's
+# quantization recipe, not a CPU the file needs. Layers are cached in the GitHub Actions cache, one scope per
+# architecture (written by main, read by pull requests).
 
 on:
   push:
@@ -75,9 +78,18 @@ jobs:
         run: node --test tests/frontend/*.test.mjs
 
   image-check:
-    name: Build Container Image (PR check)
+    name: Build Container Image (PR check, ${{ matrix.arch }})
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04-arm
+    strategy:
+      # One architecture failing must not cancel the other: both logs tell what broke where.
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - arch: amd64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -91,23 +103,33 @@ jobs:
         with:
           context: ./app
           file: ./app/Dockerfile
-          platforms: linux/arm64
+          platforms: linux/${{ matrix.arch }}
           push: false
-          cache-from: type=gha
+          # One cache per architecture: a shared scope would make the two builds overwrite each other's cache.
+          cache-from: type=gha,scope=rag-api-${{ matrix.arch }}
 
+  # Once per architecture, each natively on a runner of that architecture (never emulated): mk4 (Hetzner) nodes are
+  # arm64, the Contabo k3s nodes amd64, and an image without a node's architecture fails there to pull ("not found").
+  # Each pushes only <sha>-<arch>; `publish` joins both into the tags Kubernetes pulls.
   build-and-push:
-    name: Build and Push Container Image
+    name: Build and Push Container Image (${{ matrix.arch }})
     needs: test
     # Only main is deployed: a manual run on another branch would otherwise bump main's manifest to that branch's image.
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04-arm
+    strategy:
+      # Nothing is published unless both pass, but a failure in one must not cancel the other halfway through a push.
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - arch: amd64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
       contents: read
       packages: write
-    outputs:
-      image_name: ${{ steps.meta.outputs.image_name }}
-      image_tag: ${{ steps.meta.outputs.image_tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -117,9 +139,7 @@ jobs:
         id: meta
         env:
           OWNER: ${{ github.repository_owner }}
-        run: |
-          echo "image_name=ghcr.io/${OWNER,,}/moks-rag-api" >> "$GITHUB_OUTPUT"
-          echo "image_tag=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+        run: echo "image_name=ghcr.io/${OWNER,,}/moks-rag-api" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -128,18 +148,76 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 
-      - name: Build and push
+      - name: Build and push this architecture
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ./app
           file: ./app/Dockerfile
-          platforms: linux/arm64
+          platforms: linux/${{ matrix.arch }}
           push: true
-          tags: |
-            ${{ steps.meta.outputs.image_name }}:${{ steps.meta.outputs.image_tag }}
-            ${{ steps.meta.outputs.image_name }}:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: ${{ steps.meta.outputs.image_name }}:${{ github.sha }}-${{ matrix.arch }}
+          cache-from: type=gha,scope=rag-api-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=rag-api-${{ matrix.arch }}
+
+      - name: Log out
+        if: always()
+        run: docker logout ghcr.io
+
+  # Joins both architectures' builds into one multi-architecture tag (an image index), so each node pulls the build for
+  # its own CPU. Registry-side only (docker buildx imagetools): nothing is rebuilt. The <sha>-arm64 and <sha>-amd64 tags
+  # stay in the registry: each names one architecture's build.
+  publish:
+    name: Publish Multi-Arch Image
+    needs: build-and-push
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_name: ${{ steps.meta.outputs.image_name }}
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+    steps:
+      - name: Compute image coordinates
+        id: meta
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          echo "image_name=ghcr.io/${OWNER,,}/moks-rag-api" >> "$GITHUB_OUTPUT"
+          echo "image_tag=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Join both architectures under <sha> and latest
+        env:
+          IMAGE: ${{ steps.meta.outputs.image_name }}
+          TAG: ${{ steps.meta.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create -t "$IMAGE:$TAG" "$IMAGE:$TAG-arm64" "$IMAGE:$TAG-amd64"
+          docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$TAG"
+
+      # A tag with one architecture only would show up later, as a pod on the other kind of node that cannot pull it.
+      - name: Check that both tags hold both architectures
+        env:
+          IMAGE: ${{ steps.meta.outputs.image_name }}
+          TAG: ${{ steps.meta.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for ref in "$IMAGE:$TAG" "$IMAGE:latest"; do
+            platforms="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$ref" |
+              jq -r '[.manifests[]?.platform | select(. != null and .os != "unknown") | "\(.os)/\(.architecture)"] | sort | join(" ")')"
+            echo "$ref: ${platforms:-none}"
+            if [[ "$platforms" != "linux/amd64 linux/arm64" ]]; then
+              echo "::error::$ref holds '${platforms:-no platform list}', not linux/amd64 and linux/arm64"
+              failed=1
+            fi
+          done
+          exit "$failed"
 
       - name: Log out
         if: always()
@@ -147,7 +225,7 @@ jobs:
 
   update-manifests:
     name: Update Kustomize Image Tag
-    needs: build-and-push
+    needs: publish
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     permissions:
@@ -160,8 +238,8 @@ jobs:
 
       - name: Commit the new tag to deploy/k8s/kustomization.yaml
         env:
-          IMAGE_NAME: ${{ needs.build-and-push.outputs.image_name }}
-          IMAGE_TAG: ${{ needs.build-and-push.outputs.image_tag }}
+          IMAGE_NAME: ${{ needs.publish.outputs.image_name }}
+          IMAGE_TAG: ${{ needs.publish.outputs.image_tag }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"

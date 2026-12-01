@@ -10,7 +10,8 @@ spec:
   source:
     repoURL: https://github.com/mrjithendar/moks-rag.git
     targetRevision: main
-    path: deploy/k8s
+    # deploy/k8s with Contabo's StorageClass (deploy/k8s-contabo/kustomization.yaml says why).
+    path: deploy/k8s-contabo
   destination:
     server: https://kubernetes.default.svc
     namespace: rag
