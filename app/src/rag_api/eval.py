@@ -6,7 +6,8 @@ and what the reranker changes and costs.
         [--rerank default|on|off] [--json report.json]
 
     python -m rag_api.eval --questions cms_content --compare-rerank \\
-        [--rerank-candidates N [N ...]] [--min-recall3-gain G --max-p95-ms MS] [--check-model]
+        [--rerank-candidates N [N ...]] [--min-recall3-gain G --max-p95-ms MS] [--check-model] \\
+        [--live] [--store]
 
 The token comes from RAG_EVAL_TOKEN (any token that may read the collection; --compare-rerank,
 --rerank on and --rerank-candidates need one whose access rule has "eval", like service rag-eval).
@@ -27,6 +28,11 @@ rerank p95 < MS with every search reranked; inconclusive when some searches were
 busy, unavailable). --check-model also runs rag_api.rerank_check in this process: the int8 file
 against fp32 on this pod's CPU.
 
+The single pass without --rerank is "live": rag-api's own settings, what searches get now. --live
+adds it before the other passes. --store writes one rag_eval_runs row per pass to DATABASE_URL
+(db.py; pending migrations first); rag-api exports the latest live Recall@3 as
+rag_eval_recall_at_3. Without DATABASE_URL nothing is stored and the exit status is 1.
+
 Question files (YAML):
 
     collection: cms_content            # optional, --collection wins
@@ -45,11 +51,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import math
 import os
 import sys
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -279,16 +287,20 @@ def compare(
 
 
 def plan(args: argparse.Namespace) -> list[Pass]:
+    """The passes to run. "live" = rag-api's own settings (what searches get now; rag_eval_runs'
+    live rows feed rag_eval_recall_at_3), first when --live is given with other passes."""
     candidates: list[int | None] = list(args.rerank_candidates or [None])
+    on = [Pass(f"rerank-on@{c}" if c else "rerank-on", "on", c) for c in candidates]
+    live = [Pass("live")] if args.live else []
     if args.compare_rerank:
-        return [Pass("rerank-off", "off")] + [
-            Pass(f"rerank-on@{c}" if c else "rerank-on", "on", c) for c in candidates
-        ]
+        return [*live, Pass("rerank-off", "off"), *on]
     if args.rerank_candidates and args.rerank != "on":
         raise SystemExit("--rerank-candidates needs --rerank on or --compare-rerank")
     if args.rerank == "on":
-        return [Pass(f"rerank-on@{c}" if c else "rerank-on", "on", c) for c in candidates]
-    return [Pass(args.rerank if args.rerank != "default" else "default", args.rerank)]
+        return [*live, *on]
+    if args.rerank == "off":
+        return [*live, Pass("rerank-off", "off")]
+    return [Pass("live")]
 
 
 async def ask(client: httpx.AsyncClient, body: dict[str, Any]) -> tuple[dict[str, Any], float]:
@@ -425,7 +437,59 @@ async def run(
             for p in passes
             if p.rerank == "on"
         }
+    if args.store:
+        database_url = os.environ.get("DATABASE_URL", "")
+        if not database_url:
+            report["stored"] = {"error": "DATABASE_URL is not set: nothing stored"}
+        else:
+            try:
+                report["stored"] = await store_report(report, path, database_url)
+            except Exception as exc:  # noqa: BLE001 - the report is still printed
+                report["stored"] = {"error": f"{type(exc).__name__}: {str(exc)[:300]}"}
     return report
+
+
+async def store_report(
+    report: dict[str, Any], questions: Path, database_url: str
+) -> dict[str, Any]:
+    """One rag_eval_runs row per pass (db.py), in one transaction, after applying any pending
+    migration. Returns the run id and the number of rows."""
+    import psycopg
+
+    from rag_api.db import migrate
+
+    run_id = str(uuid.uuid4())
+    data = questions.read_bytes()
+    check = report.get("model_check")
+    model_check = (
+        {k: check.get(k) for k in ("ok", "error", "max_abs_diff", "file_is_reference_int8", "host")}
+        if check
+        else None
+    )
+    async with await psycopg.AsyncConnection.connect(database_url, autocommit=True) as conn:
+        await migrate(conn)
+        async with conn.transaction():
+            for p in report["passes"]:
+                await conn.execute(
+                    "insert into rag_eval_runs (run_id, collection, eval_set, eval_set_sha256, "
+                    "config, k, top_k, metrics, verdict, server, model_check, job) values "
+                    "(%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s)",
+                    (
+                        run_id,
+                        report["collection"],
+                        questions.stem,
+                        hashlib.sha256(data).hexdigest(),
+                        p["name"],
+                        report["k"],
+                        report["top_k"],
+                        json.dumps(p),
+                        json.dumps((report.get("compare") or {}).get(p["name"])),
+                        json.dumps(report.get("server_after")),
+                        json.dumps(model_check),
+                        os.environ.get("HOSTNAME"),
+                    ),
+                )
+    return {"run_id": run_id, "rows": len(report["passes"])}
 
 
 def note(p: Pass, top_k: int) -> dict[str, str]:
@@ -447,6 +511,13 @@ def headline(report: dict[str, Any]) -> list[str]:
     for name, c in (report.get("compare") or {}).items():
         verdict = c["verdict"]
         lines.append(f"{name} vs rerank-off: {verdict['decision']}: {verdict.get('why', '')}")
+    stored = report.get("stored")
+    if stored:
+        lines.append(
+            f"stored: run {stored['run_id']}, {stored['rows']} rows in rag_eval_runs"
+            if "run_id" in stored
+            else f"NOT stored: {stored['error']}"
+        )
     check = report.get("model_check")
     if check:
         lines.append(
@@ -473,6 +544,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-recall3-gain", type=float, help="e.g. 0.03 = 3 points")
     parser.add_argument("--max-p95-ms", type=float)
     parser.add_argument("--check-model", action="store_true")
+    parser.add_argument("--live", action="store_true", help="also a pass with rag-api's settings")
+    parser.add_argument("--store", action="store_true", help="write rag_eval_runs (DATABASE_URL)")
     parser.add_argument("--json", help="also write the report to this file")
     return parser
 
@@ -486,7 +559,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.json).write_text(text + "\n", encoding="utf-8")
     for line in headline(report):
         print(line, file=sys.stderr)
-    return 0
+    return 1 if "error" in (report.get("stored") or {}) else 0
 
 
 if __name__ == "__main__":

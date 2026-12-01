@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import re
@@ -28,6 +29,7 @@ from rag_api.auth import (
 )
 from rag_api.chunking import InvalidChunkSettings
 from rag_api.config import COLLECTIONS, VIRTUAL_MODELS, CollectionName, Settings, get_settings
+from rag_api.db import FEEDBACK_GRADES, EvalMetricsCollector, Records, registered
 from rag_api.docling import DoclingClient
 from rag_api.embeddings import EmbeddingClient
 from rag_api.errors import (
@@ -48,6 +50,8 @@ from rag_api.models import (
     CollectionsStatusResponse,
     CollectionStatus,
     DeleteDocumentResponse,
+    FeedbackRequest,
+    FeedbackResponse,
     IngestJSONRequest,
     IngestResponse,
     ListDocumentsRequest,
@@ -146,6 +150,7 @@ def create_app(
     litellm_client: Any = None,
     reranker: Any = None,
     github_client: httpx.Client | None = None,
+    records: Any = None,
 ) -> FastAPI:
     """Build and wire the FastAPI application (supports dependency injection for tests)."""
     cfg = settings or get_settings()
@@ -168,8 +173,15 @@ def create_app(
         application.state.indexer = Indexer(
             cfg, application.state.qdrant, application.state.embeddings
         )
+        # The database (db.py): started in the background, never waited for.
+        application.state.records = records
+        if records is None and cfg.database_url:
+            application.state.records = Records(cfg)
+            await application.state.records.start()
         if cfg.metrics_port:
             metrics.start_metrics_server(cfg.metrics_port)
+        collector = EvalMetricsCollector(cfg) if cfg.database_url and cfg.metrics_port else None
+        exported = registered(collector) if collector is not None else contextlib.nullcontext()
 
         if cfg.ensure_collections_on_startup:
             try:
@@ -179,12 +191,15 @@ def create_app(
                     json.dumps({"event": "qdrant_bootstrap_deferred", "error": type(exc).__name__})
                 )
 
-        if cfg.playground_dir:
-            async with playground.running(application, cfg, github_client):
+        with exported:
+            if cfg.playground_dir:
+                async with playground.running(application, cfg, github_client):
+                    yield
+            else:
                 yield
-        else:
-            yield
 
+        if records is None and application.state.records is not None:
+            await application.state.records.close()
         await http_client.aclose()
         if qdrant_store is None:
             await application.state.qdrant.close()
@@ -287,6 +302,58 @@ def create_app(
         if not reranked.chunks:
             metrics.ZERO_HITS.labels(service=principal.metrics_service, collection=collection).inc()
         return reranked.chunks, reranked, timings
+
+    def record_search(
+        request: Request,
+        principal: Principal,
+        *,
+        endpoint: str,
+        collection: str,
+        query: str,
+        top_k: int,
+        min_dense_score: float | None,
+        filters: dict[str, Any] | None,
+        sources: list[RetrievedChunk],
+        reranked: Reranked,
+        rerank_mode: str,
+        timings: dict[str, float],
+    ) -> None:
+        """Queue one search for rag_query_log (QUERY_LOG_ENABLED; never the excluded services). The
+        scores are the ones this search saw: training uses them as they were, never recomputed."""
+        store: Records | None = request.app.state.records
+        service = principal.metrics_service  # the token's owner, never a claimed name
+        if store is None or not cfg.query_log_enabled or service in cfg.query_log_exclude_services:
+            return
+        store.log_query(
+            {
+                "request_id": principal.request_id,
+                "service": service,
+                "endpoint": endpoint,
+                "collection": collection,
+                "query": query,
+                "top_k": top_k,
+                "min_dense_score": min_dense_score,
+                "filters": filters,
+                "decisions": {
+                    "reranker": reranked.outcome,
+                    "rerank": rerank_mode,
+                    "rerank_candidates": reranked.candidates,
+                },
+                "results": [
+                    {
+                        "rank": rank,
+                        "doc_id": c.doc_id,
+                        "chunk_id": c.id,
+                        "chunk_index": c.metadata.get("chunk_index"),
+                        "score": c.score,
+                        "dense_score": c.dense_score,
+                        "rerank_score": c.rerank_score,
+                    }
+                    for rank, c in enumerate(sources, start=1)
+                ],
+                "timings": timings,
+            }
+        )
 
     async def complete(
         request: Request,
@@ -688,6 +755,20 @@ def create_app(
             rerank_candidates=reranked.candidates,
             timings_ms=timings,
         )
+        record_search(
+            request,
+            principal,
+            endpoint="query",
+            collection=payload.collection,
+            query=payload.query,
+            top_k=payload.top_k,
+            min_dense_score=payload.min_dense_score,
+            filters=payload.filters,
+            sources=sources,
+            reranked=reranked,
+            rerank_mode=payload.rerank,
+            timings=timings,
+        )
         return QueryResponse(
             query=payload.query,
             collection=payload.collection,
@@ -698,6 +779,52 @@ def create_app(
             reranker=reranked.outcome,
             rerank_candidates=reranked.candidates,
             timings_ms=timings,
+            request_id=principal.request_id,
+        )
+
+    # --- Relevance feedback (db.py, README "ML data") ---
+
+    @app.post("/feedback", response_model=FeedbackResponse, tags=["rag"])
+    async def feedback(
+        payload: FeedbackRequest, request: Request, principal: Principal = AuthDep
+    ) -> FeedbackResponse:
+        """Judge one document a search returned. Training uses it only together with that search's
+        rag_query_log row (same request_id, service and collection), so judge your own searches."""
+        principal.require_read(payload.collection)
+        store: Records | None = request.app.state.records
+        if store is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Feedback is not stored: rag-api has no database (DATABASE_URL)",
+            )
+        service = principal.metrics_service
+        row_id = await store.add_feedback(
+            {
+                "request_id": payload.request_id,
+                "service": service,
+                "collection": payload.collection,
+                "doc_id": payload.doc_id,
+                "chunk_id": payload.chunk_id,
+                "grade": FEEDBACK_GRADES[payload.label],
+                "source": payload.source,
+                "note": payload.note,
+            }
+        )
+        log_event(
+            "rag_feedback",
+            request_id=principal.request_id,
+            service=service,
+            judged_request_id=payload.request_id,
+            collection=payload.collection,
+            label=payload.label,
+            source=payload.source,
+        )
+        return FeedbackResponse(
+            id=row_id,
+            request_id=payload.request_id,
+            doc_id=payload.doc_id,
+            label=payload.label,
+            service=service,
         )
 
     # --- OpenAI-compatible endpoints for Open WebUI ---
@@ -804,15 +931,30 @@ def create_app(
                 if payload.min_dense_score is not None
                 else cfg.default_min_dense_score
             )
-            sources, reranked, _timings = await retrieve(
+            chat_top_k = payload.top_k or cfg.default_top_k
+            sources, reranked, timings = await retrieve(
                 request,
                 principal,
                 collection=collection,
                 query=search_query,
-                top_k=payload.top_k or cfg.default_top_k,
+                top_k=chat_top_k,
                 filters=payload.filters,
                 min_dense_score=min_dense,
                 endpoint="chat",
+            )
+            record_search(
+                request,
+                principal,
+                endpoint="chat",
+                collection=collection,
+                query=search_query,
+                top_k=chat_top_k,
+                min_dense_score=min_dense,
+                filters=payload.filters,
+                sources=sources,
+                reranked=reranked,
+                rerank_mode="default",
+                timings=timings,
             )
             system_text = system_prompt(f"{virtual_cfg['system_prompt']}\nCollection: {collection}")
             forwarded = [{"role": "system", "content": system_text}]

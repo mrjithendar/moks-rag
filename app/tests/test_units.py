@@ -576,9 +576,10 @@ def test_eval_percentile_and_plan() -> None:
     def names(*argv: str) -> list[str]:
         return [p.name for p in plan(build_parser().parse_args(["--questions", "x", *argv]))]
 
-    assert names() == ["default"]
-    assert names("--rerank", "off") == ["off"]
+    assert names() == ["live"]
+    assert names("--rerank", "off") == ["rerank-off"]
     assert names("--compare-rerank") == ["rerank-off", "rerank-on"]
+    assert names("--compare-rerank", "--live") == ["live", "rerank-off", "rerank-on"]
     assert names("--compare-rerank", "--rerank-candidates", "10", "20") == [
         "rerank-off",
         "rerank-on@10",
