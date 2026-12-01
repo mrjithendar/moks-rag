@@ -11,6 +11,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import httpx
@@ -77,11 +78,27 @@ from rag_api.prompts import (
     system_prompt,
 )
 from rag_api.rerank import Reranked, RerankGate, host_info
-from rag_api.store import HIDDEN_KEYS, QdrantStore
+from rag_api.store import HIDDEN_KEYS, Hybrid, QdrantStore
 
 logger = logging.getLogger("rag_api.main")
 
 _FILTER_KEY = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+FUSION = "fusion_weights"  # the model kind that weighs dense against sparse in rank fusion
+
+
+def weights_list(weights: tuple[float, float] | None) -> list[float] | None:
+    return list(weights) if weights is not None else None
+
+
+@dataclass
+class Retrieval:
+    """One search's chunks and how they were found."""
+
+    chunks: list[RetrievedChunk]
+    reranked: Reranked
+    timings: dict[str, float]
+    hybrid: Hybrid
+    fusion_from: str  # what decided the fusion weights: QueryResponse.ml["fusion_weights"]
 
 
 def _extract_answer_and_usage(
@@ -294,9 +311,13 @@ def create_app(
         endpoint: str,
         rerank: bool | None = None,
         rerank_candidates: int | None = None,
-    ) -> tuple[list[RetrievedChunk], Reranked, dict[str, float]]:
+        fusion_weights: tuple[float, float] | None = None,
+        fusion_lists: bool = False,
+    ) -> Retrieval:
         """Embed, hybrid search, rerank. `rerank` forces the reranker on/off for this search (None =
-        the deployment's switch). Also returns each step's server-side time in milliseconds."""
+        the deployment's switch); `fusion_weights` the request's own RRF weights (None = the
+        fusion_weights model or its rule, plain RRF). Also returns each step's server-side time in
+        milliseconds."""
         _check_filters(filters)
         state = request.app.state
         timings: dict[str, float] = {}
@@ -304,17 +325,32 @@ def create_app(
         dense, sparse = await state.embeddings.embed_query(query)
         timings["embed_query"] = round((time.perf_counter() - started) * 1000, 2)
         gate: RerankGate = state.reranker
+        weights, fusion_from = ml_choice(request, FUSION, collection, fusion_weights, rule=None)
         started = time.perf_counter()
-        candidates = await state.qdrant.hybrid_search(
+        hybrid = await state.qdrant.hybrid_search(
             collection=collection,
             dense_vector=dense,
             sparse_vector=sparse,
             top_k=gate.candidates(top_k, force=rerank, candidates=rerank_candidates),
             filters=filters,
             min_dense_score=min_dense_score,
+            fusion_weights=weights,
+            with_lists=fusion_lists,
         )
         timings["search"] = round((time.perf_counter() - started) * 1000, 2)
-        reranked = await gate.rerank(query, candidates, top_k, force=rerank)
+        if hybrid.fallback is not None:
+            metrics.ML_FALLBACKS.labels(kind=FUSION, collection=collection).inc()
+            log_event(
+                "ml_fallback",
+                request_id=principal.request_id,
+                kind=FUSION,
+                collection=collection,
+                decided_by=fusion_from,
+                reason=hybrid.fallback,
+            )
+            failed = "request" if fusion_from == "request" else "model"
+            fusion_from = f"rule ({failed} failed)"
+        reranked = await gate.rerank(query, hybrid.chunks, top_k, force=rerank)
         if reranked.seconds is not None:
             timings["rerank"] = round(reranked.seconds * 1000, 2)
         metrics.RETRIEVALS.labels(
@@ -322,21 +358,20 @@ def create_app(
         ).inc()
         if not reranked.chunks:
             metrics.ZERO_HITS.labels(service=principal.metrics_service, collection=collection).inc()
-        return reranked.chunks, reranked, timings
+        return Retrieval(reranked.chunks, reranked, timings, hybrid, fusion_from)
 
-    def dense_floor(
-        request: Request, collection: str, requested: float | None, rule: float | None
-    ) -> tuple[float | None, str]:
-        """The cosine floor of one search and what decided it: the request's own value, else the
-        min_dense_score model when the registry says model, else the rule (`rule`)."""
-        kind = "min_dense_score"
+    def ml_choice(
+        request: Request, kind: str, collection: str, requested: Any, rule: Any
+    ) -> tuple[Any, str]:
+        """One model-backed value of a search and what decided it: the request's own value, else
+        the kind's model when the registry says model (its loaded value), else `rule`."""
         if requested is not None:
             metrics.ML_DECISIONS.labels(kind=kind, collection=collection, mode="request").inc()
             return requested, "request"
         decision = request.app.state.models.decide(kind, collection)
         metrics.ML_DECISIONS.labels(kind=kind, collection=collection, mode=decision.mode).inc()
         if decision.mode == "model":
-            return float(decision.model), decision.label
+            return decision.model, decision.label
         return rule, decision.label
 
     def record_search(
@@ -349,10 +384,8 @@ def create_app(
         top_k: int,
         min_dense_score: float | None,
         filters: dict[str, Any] | None,
-        sources: list[RetrievedChunk],
-        reranked: Reranked,
+        found: Retrieval,
         rerank_mode: str,
-        timings: dict[str, float],
         floor_source: str = "request",
     ) -> None:
         """Queue one search for rag_query_log (QUERY_LOG_ENABLED; never the excluded services). The
@@ -372,10 +405,12 @@ def create_app(
                 "min_dense_score": min_dense_score,
                 "filters": filters,
                 "decisions": {
-                    "reranker": reranked.outcome,
+                    "reranker": found.reranked.outcome,
                     "rerank": rerank_mode,
-                    "rerank_candidates": reranked.candidates,
+                    "rerank_candidates": found.reranked.candidates,
                     "min_dense_score": floor_source,
+                    FUSION: found.fusion_from,
+                    "fusion_weights_used": weights_list(found.hybrid.weights),
                 },
                 "results": [
                     {
@@ -387,9 +422,9 @@ def create_app(
                         "dense_score": c.dense_score,
                         "rerank_score": c.rerank_score,
                     }
-                    for rank, c in enumerate(sources, start=1)
+                    for rank, c in enumerate(found.chunks, start=1)
                 ],
-                "timings": timings,
+                "timings": found.timings,
             }
         )
 
@@ -745,11 +780,15 @@ def create_app(
             principal.require_evaluate('force the reranker on ("rerank": "on")')
         if payload.rerank_candidates is not None:
             principal.require_evaluate("set rerank_candidates")
+        if payload.fusion_weights is not None:
+            principal.require_evaluate("set fusion_weights")
+        if payload.include_fusion_lists:
+            principal.require_evaluate("read the fusion lists (include_fusion_lists)")
         force = {"on": True, "off": False}.get(payload.rerank)
-        floor, floor_source = dense_floor(
-            request, payload.collection, payload.min_dense_score, rule=None
+        floor, floor_source = ml_choice(
+            request, "min_dense_score", payload.collection, payload.min_dense_score, rule=None
         )
-        sources, reranked, timings = await retrieve(
+        found = await retrieve(
             request,
             principal,
             collection=payload.collection,
@@ -760,7 +799,10 @@ def create_app(
             endpoint="query",
             rerank=force,
             rerank_candidates=payload.rerank_candidates,
+            fusion_weights=payload.fusion_weights,
+            fusion_lists=payload.include_fusion_lists,
         )
+        sources, reranked, timings = found.chunks, found.reranked, found.timings
 
         llm_model = payload.model or cfg.default_llm_model
         answer: str | None = None
@@ -797,6 +839,8 @@ def create_app(
             timings_ms=timings,
             min_dense_score=floor,
             min_dense_score_from=floor_source,
+            fusion_weights=weights_list(found.hybrid.weights),
+            fusion_weights_from=found.fusion_from,
         )
         record_search(
             request,
@@ -807,10 +851,8 @@ def create_app(
             top_k=payload.top_k,
             min_dense_score=floor,
             filters=payload.filters,
-            sources=sources,
-            reranked=reranked,
+            found=found,
             rerank_mode=payload.rerank,
-            timings=timings,
             floor_source=floor_source,
         )
         return QueryResponse(
@@ -825,7 +867,9 @@ def create_app(
             timings_ms=timings,
             request_id=principal.request_id,
             min_dense_score=floor,
-            ml={"min_dense_score": floor_source},
+            fusion_weights=weights_list(found.hybrid.weights),
+            fusion_lists=found.hybrid.lists,
+            ml={"min_dense_score": floor_source, FUSION: found.fusion_from},
         )
 
     # --- Relevance feedback (db.py, README "ML data") ---
@@ -972,11 +1016,15 @@ def create_app(
             if cfg.condense_followups and any(m.role == "assistant" for m in history):
                 search_query = await condense(request, principal, history, latest)
 
-            min_dense, floor_source = dense_floor(
-                request, collection, payload.min_dense_score, rule=cfg.default_min_dense_score
+            min_dense, floor_source = ml_choice(
+                request,
+                "min_dense_score",
+                collection,
+                payload.min_dense_score,
+                rule=cfg.default_min_dense_score,
             )
             chat_top_k = payload.top_k or cfg.default_top_k
-            sources, reranked, timings = await retrieve(
+            found = await retrieve(
                 request,
                 principal,
                 collection=collection,
@@ -986,6 +1034,7 @@ def create_app(
                 min_dense_score=min_dense,
                 endpoint="chat",
             )
+            sources, reranked = found.chunks, found.reranked
             record_search(
                 request,
                 principal,
@@ -995,10 +1044,8 @@ def create_app(
                 top_k=chat_top_k,
                 min_dense_score=min_dense,
                 filters=payload.filters,
-                sources=sources,
-                reranked=reranked,
+                found=found,
                 rerank_mode="default",
-                timings=timings,
                 floor_source=floor_source,
             )
             system_text = system_prompt(f"{virtual_cfg['system_prompt']}\nCollection: {collection}")

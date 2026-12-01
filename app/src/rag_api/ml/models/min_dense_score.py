@@ -38,16 +38,14 @@ from typing import Any
 import numpy as np
 
 from rag_api.config import COLLECTIONS
-from rag_api.eval import NO_ANSWER, SETS_DIR, Question, load_questions
+from rag_api.eval import SETS_DIR, Question, load_questions
 from rag_api.ml.artifacts import pack
+from rag_api.ml.evalset import TOP_K, is_no_answer, too_small
 from rag_api.ml.job import JobContext, register_trainer
 from rag_api.ml.kinds import Kind, register_kind
 from rag_api.ml.train import register
 
 NAME = "min_dense_score"
-MIN_QUESTIONS = 40  # moks-cms's rule for its eval set (rag_eval.yaml): at least 40 questions...
-MIN_NO_ANSWER = 6  # ...and at least 6 no-answer ones
-TOP_K = 20  # chunks per question, as rag_api.eval asks (4 x the largest k)
 
 
 def load(arrays: dict[str, np.ndarray], metrics: dict[str, Any]) -> float:
@@ -95,7 +93,7 @@ async def collect(rag: Any, collection: str, questions: list[Question]) -> Score
             for s in sources
             if s.get("dense_score") is not None
         ]
-        if q.type == NO_ANSWER or not q.expected:
+        if is_no_answer(q):
             scores.no_answer.append((q.id, max((d for _, d in dense), default=None)))
         else:
             hits = [d for doc, d in dense if doc in q.expected]
@@ -178,13 +176,9 @@ async def train_collection(ctx: JobContext, collection: str, path: Path | None) 
     if path is None:
         return await not_yet(f"no eval set for {collection} yet (rag_api/eval_sets)")
     questions, _ = load_questions(path, None)
-    no_answer = sum(1 for q in questions if q.type == NO_ANSWER or not q.expected)
-    if len(questions) < MIN_QUESTIONS or no_answer < MIN_NO_ANSWER:
-        return await not_yet(
-            f"the eval set has {len(questions)} questions, {no_answer} no-answer: it needs "
-            f"{MIN_QUESTIONS} and {MIN_NO_ANSWER}",
-            n=len(questions),
-        )
+    small = too_small(questions)
+    if small:
+        return await not_yet(small, n=len(questions))
     if ctx.rag is None:
         raise RuntimeError("RAG_ML_TOKEN is not set: scripts/issue-service-token.sh rag-ml")
     scores = await collect(ctx.rag, collection, questions)

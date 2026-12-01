@@ -156,19 +156,19 @@ def test_searches_use_the_floor(fakes: dict[str, Any]) -> None:
         chat = {"model": "moks-cms", "messages": [{"role": "user", "content": body["query"]}]}
 
         used = client.post("/query", headers=svc("moks-cms"), json=body).json()
-        assert used["min_dense_score"] == floor and used["ml"] == {"min_dense_score": "model v1"}
+        assert used["min_dense_score"] == floor and used["ml"]["min_dense_score"] == "model v1"
         assert [s["doc_id"] for s in used["sources"]] == ["blog:helm"]  # the rest is under it
         assert client.post("/v1/chat/completions", headers=auth(), json=chat).status_code == 200
         assert log.queries[-1]["min_dense_score"] == floor  # chat uses the model too
         assert log.queries[-1]["decisions"]["min_dense_score"] == "model v1"
 
         own = client.post("/query", headers=svc("moks-cms"), json={**body, "min_dense_score": -1})
-        assert own.json()["ml"] == {"min_dense_score": "request"}  # the request's floor wins
+        assert own.json()["ml"]["min_dense_score"] == "request"  # the request's floor wins
         assert len(own.json()["sources"]) == 2
 
         asyncio.run(registry.set_override("min_dense_score", "*", "rule", "rag-admin"))
         rule = client.post("/query", headers=svc("moks-cms"), json=body).json()
-        assert rule["min_dense_score"] is None and rule["ml"] == {"min_dense_score": "rule"}
+        assert rule["min_dense_score"] is None and rule["ml"]["min_dense_score"] == "rule"
         assert len(rule["sources"]) == 2
         # Chat's rule is DEFAULT_MIN_DENSE_SCORE.
         assert client.post("/v1/chat/completions", headers=auth(), json=chat).status_code == 200

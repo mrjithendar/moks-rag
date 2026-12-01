@@ -459,6 +459,8 @@ def test_query_log_rows(fakes: dict[str, Any]) -> None:
             "rerank": "default",
             "rerank_candidates": 0,
             "min_dense_score": "rule",  # no database: every model decision is the rule
+            "fusion_weights": "rule",
+            "fusion_weights_used": None,  # plain RRF
         }
         assert set(row["timings"]) == {"embed_query", "search"}
         assert row["results"] == []  # the filter matched nothing: still logged
