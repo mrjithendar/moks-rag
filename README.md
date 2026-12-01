@@ -22,7 +22,7 @@ All components run in the `rag` namespace and communicate over internal Kubernet
 | `moks-sre` | `sre_knowledge` | `dense` (1024 cosine) + `sparse` (BM25/IDF) | `moks-sre` runbooks & incidents |
 | `moks-cms` | `cms_content` | `dense` (1024 cosine) + `sparse` (BM25/IDF) | `moks-cms` articles & webhook sync |
 | `moks-seo-agent` | `seo_intel` | `dense` (1024 cosine) + `sparse` (BM25/IDF) | `moks-seo-agent` audits & SERP intel |
-| `mrjithendar-repos` | `github_repos` | `dense` (1024 cosine) + `sparse` (BM25/IDF) | the GitHub repositories' documentation, nightly ([Indexing the GitHub repositories](#indexing-the-github-repositories)) |
+| `mrjithendar-repos` | `github_repos` | `dense` (1024 cosine) + `sparse` (BM25/IDF) | the GitHub repositories' documentation, hourly ([Indexing the GitHub repositories](#indexing-the-github-repositories)) |
 
 ---
 
@@ -72,7 +72,7 @@ moks-rag/
 │   │   ├── rag-api-image/       # the rag-api image tag (Kustomize Component), bumped by CI, used by rag-api and repo-index
 │   │   ├── open-webui/          # open-webui.yaml + routing.yaml (/chat)
 │   │   ├── qdrant/              # Qdrant's routing.yaml (/qdrant); Qdrant itself is the Helm chart in moks-rag-qdrant
-│   │   ├── repo-index/          # what to index from GitHub + the nightly CronJob
+│   │   ├── repo-index/          # what to index from GitHub + the hourly CronJob
 │   │   ├── rag-eval/            # the retrieval evaluation CronJob (weekly; also started by hand)
 │   │   ├── rag-ml/              # the training CronJobs (rag-ml image): weekly, and POST /ml/run's (every minute)
 │   │   ├── rag-secrets.sealed-secret.yaml.template
@@ -360,7 +360,7 @@ How `/docling` works: the `docling-serve` VirtualService in `deploy/k8s/docling-
 
 ### Which repositories
 
-The [nightly indexer's](#indexing-the-github-repositories): ConfigMap `repo-index` (`orgs` + `extra_repos` − `exclude_repos`, archived ones left out) and its `GITHUB_TOKEN` (Secret `rag/repo-index-github`). A config change applies without a restart; the repository list is otherwise kept until **Refresh list**. Nothing is cloned: a branch's file listing, and the selected files' contents, through the GitHub API. **Set the token**: without it only public repositories are visible and GitHub allows 60 requests an hour, shared with the indexer.
+The [hourly indexer's](#indexing-the-github-repositories): ConfigMap `repo-index` (`orgs` + `extra_repos` − `exclude_repos`, archived ones left out) and its `GITHUB_TOKEN` (Secret `rag/repo-index-github`). A config change applies without a restart; the repository list is otherwise kept until **Refresh list**. Nothing is cloned: a branch's file listing, and the selected files' contents, through the GitHub API. **Set the token**: without it only public repositories are visible and GitHub allows 60 requests an hour, shared with the indexer.
 
 ```bash
 # A fine-grained token with read-only "Contents" on the repositories (needed for private ones).
@@ -379,11 +379,11 @@ Paste the token on the playground's sign-in page. `rag-admin` and the shared tok
 
 The browser gets an HttpOnly, Secure, SameSite=Strict cookie for `/rag/playground` only, signed with a key derived from the token: the token is not stored in the browser, and rotating it ends its sessions. Every answer is `Cache-Control: no-store` (Cloudflare caches by URL alone) with a strict Content-Security-Policy. Extracted text is untrusted: it is shown as text, never as HTML, and remote pictures are not loaded. GitHub and docling-serve are only ever called by rag-api. Note that jithendar.com is one origin shared with other tools: a script injected into any of them could use an open playground session.
 
-### What indexing stores, and the nightly run
+### What indexing stores, and the hourly run
 
 One document per file, with the indexer's own `doc_id` (`owner/name/path`), title and URL, so a file is never stored twice. Metadata: `repo`, `path`, `branch`, `commit_sha`, `blob_sha`, `url`, `filename`, `mime`, `size_bytes`, `pages`, `converter`, `conversion_ocr`, `conversion_tables`, `conversion_id`, `indexed_via: "playground"`. Indexing the same file content with the same options again embeds nothing (`unchanged`); the file list shows `indexed` or `changed since indexed`.
 
-The nightly run **keeps** a playground conversion while the file is unchanged on the default branch, even if its globs do not match the file (or it is over `max_file_bytes`). When the file changes, the run converts it again its usual way (default docling options, not the ones chosen in the playground; index it again from the playground to apply those). When the file is removed, or its repository leaves the config, the entry is deleted. `repo_index_repo` log lines count `kept`.
+The hourly run **keeps** a playground conversion while the file is unchanged on the default branch, even if its globs do not match the file (or it is over `max_file_bytes`). When the file changes, the run converts it again its usual way (default docling options, not the ones chosen in the playground; index it again from the playground to apply those). When the file is removed, or its repository leaves the config, the entry is deleted. `repo_index_repo` log lines count `kept`.
 
 ### Limits, clean-up and operation
 
@@ -619,14 +619,22 @@ How `/llm` works: the `litellm` VirtualService in `deploy/k8s/litellm/routing.ya
 
 ## Indexing the GitHub repositories
 
-The chat model **`mrjithendar-repos`** answers from the documentation of the GitHub repositories (collection `github_repos`). CronJob `repo-index` (`deploy/k8s/repo-index/repo-index.yaml`) fills it every night at 02:00 UTC with `python -m rag_api.repo_index` from the rag-api image:
+The chat model **`mrjithendar-repos`** answers from the documentation of the GitHub repositories (collection `github_repos`). CronJob `repo-index` (`deploy/k8s/repo-index/repo-index.yaml`) keeps it current **every hour**, on the hour, with `python -m rag_api.repo_index` from the rag-api image:
 
 1. It lists every repository of `mrjithendar` that is not archived (one GitHub API call), so **a new repository is indexed by the next run without any change**.
-2. For each, it downloads the default branch as one tarball and takes the files that match `include` and no `exclude` glob in the config: Markdown, MDX, reStructuredText, text, PDF, DOCX and PPTX, without `jithendar.com/content/` (the blog posts: moks-cms indexes them into `cms_content`), test fixtures, diagram captions, `node_modules` and the like.
+2. For each, it asks GitHub for the default branch's file list with each file's git blob id (one API call) and rag-api for the `blob_sha` of each stored document (one call). **A file whose blob id matches is not downloaded or sent, and a repository where nothing changed is not downloaded at all.** Otherwise it downloads the default branch as one tarball and takes the new and changed files that match `include` and no `exclude` glob in the config: Markdown, MDX, reStructuredText, text, PDF, DOCX and PPTX, without `jithendar.com/content/` (the blog posts: moks-cms indexes them into `cms_content`), test fixtures, diagram captions, `node_modules` and the like.
 3. Each file is one document, `doc_id` `owner/name/path`, sent to rag-api one at a time: text as text, PDF/DOCX/PPTX as an upload that rag-api converts with docling-serve. Its metadata has `repo`, `path`, `branch`, `url` (the file on GitHub) and `blob_sha`, so an unchanged file is answered `unchanged` without embedding anything, and answers can link to the file.
 4. Then it deletes what is gone: files removed from a repository or no longer matching, and every document of a repository that was deleted, archived or excluded. Nothing is deleted when listing GitHub failed or a repository could not be read.
 
 Files indexed by hand in the [Docling Playground](#docling-playground) are an exception: their conversion is kept while the file is unchanged.
+
+Every file is sent instead, as before incremental runs, with `"full": true` in the config (or `REPO_INDEX_FULL=true`
+for a run by hand): for instance after changing rag-api's chunking, which a file's blob id does not show. A run falls
+back to that by itself for a repository whose file list GitHub cut short (very large ones) or when rag-api cannot return
+the blob ids. A file rag-api refuses (no text, empty) is never stored, so every run sends it again until it changes:
+the log has a `repo_index_file_rejected` for each; an `exclude` glob stops it. An hourly run where nothing changed
+costs one GitHub API call per repository (about 14 for `mrjithendar`, well within the 60 an hour even without a token)
+and one rag-api call each.
 
 On 2026-11-26 that was 11 repositories, 419 files, 3.6 MB of text (one PDF); the first run embeds all of it, later runs only what changed.
 
@@ -639,6 +647,7 @@ On 2026-11-26 that was 11 repositories, 419 files, 3.6 MB of text (one PDF); the
 | `exclude_repos` | `"owner/name"` never indexed |
 | `include`, `exclude` | path globs: `**/` any directories (none included), `*` anything but `/`; `"owner/name:glob"` applies to one repository |
 | `max_file_bytes` | skip larger files; `null` = no limit |
+| `full` | `true`: send every file every run (default `false`: only new and changed ones) |
 
 **Once, before the first run:**
 
@@ -646,7 +655,7 @@ On 2026-11-26 that was 11 repositories, 419 files, 3.6 MB of text (one PDF); the
 scripts/issue-service-token.sh repo-indexer            # Secret rag/repo-indexer-rag; restarts rag-api
 # optional, raises the GitHub API limit (60 calls an hour without it, shared by the cluster's address):
 kubectl -n rag create secret generic repo-index-github --from-literal=GITHUB_TOKEN=<token, no scopes needed>
-kubectl -n rag create job --from=cronjob/repo-index repo-index-first     # or wait for 02:00 UTC
+kubectl -n rag create job --from=cronjob/repo-index repo-index-first     # or wait for the next hour
 kubectl -n rag logs -f job/repo-index-first -c repo-index
 ```
 

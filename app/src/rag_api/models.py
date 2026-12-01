@@ -64,11 +64,22 @@ class ListDocumentsRequest(BaseModel):
     filters: dict[str, str | int | float | bool] | None = Field(
         default=None, description="Exact-match payload metadata filters"
     )
+    fields: list[str] | None = Field(
+        default=None,
+        max_length=10,
+        description=(
+            "Also return these metadata fields of each document (its newest version), e.g. "
+            '["blob_sha"]: never the text or the stored source document'
+        ),
+    )
 
 
 class ListDocumentsResponse(BaseModel):
     collection: str
     doc_ids: list[str]
+    fields: dict[str, dict[str, Any]] | None = Field(
+        default=None, description="With `fields` asked: doc_id -> those fields"
+    )
 
 
 class QueryRequest(BaseModel):

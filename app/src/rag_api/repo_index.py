@@ -10,9 +10,19 @@ GitHub repositories"):
   glob applies to every repository, or to one when written "owner/name:glob". `**/` matches any
   number of directories (none included), `*` anything but "/".
 
-How: one listing call to the GitHub API per org (per extra repository), then the default branch as
-one tarball from codeload.github.com (not counted against the API's rate limit). GITHUB_TOKEN, when
-set, is sent to the API only (60 calls an hour without it, shared by the cluster's address).
+How: one listing call to the GitHub API per org (per extra repository). Then, per repository, only
+what changed (incremental, the default): the default branch's file list with each file's git blob id
+(one API call: git/trees, recursive) against the blob_sha rag-api holds for each document (one call:
+POST /documents/list with fields). A file whose blob id matches is not downloaded or sent; a
+repository where nothing changed is not downloaded at all. Otherwise the default branch comes as one
+tarball from codeload.github.com (not counted against the API's rate limit) and only the new and
+changed files are sent. Every file is sent instead (the way it always was) with `"full": true` in
+the config or REPO_INDEX_FULL=true, and by itself when rag-api cannot return the blob ids or GitHub
+cut a very large repository's file list short. GITHUB_TOKEN, when set, is sent to the API only (60
+calls an hour without it, shared by the cluster's address).
+
+A file rag-api refuses (no text in it, empty) is never stored, so each run sends it again until it
+changes or an `exclude` glob covers it: the log has a `repo_index_file_rejected` for each.
 
 Each file is one rag-api document, sent one at a time and waited for (an ingest takes as long as
 bge-m3 needs; rag-api makes a resend wait for the first one, so nothing is embedded twice):
@@ -38,6 +48,7 @@ no text, a chunk too long) is logged and counted as rejected, not failed.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import io
 import json
@@ -79,6 +90,7 @@ class Config:
     include: tuple[str, ...] = ()
     exclude: tuple[str, ...] = ()
     max_file_bytes: int | None = None
+    full: bool = False  # send every file, as before incremental runs (README "Indexing ...")
 
     @classmethod
     def from_json(cls, raw: str) -> Config:
@@ -88,6 +100,9 @@ class Config:
         max_bytes = data.get("max_file_bytes")
         if max_bytes is not None and (not isinstance(max_bytes, int) or max_bytes < 1):
             raise ValueError("max_file_bytes must be a positive integer or null (no limit)")
+        full = data.get("full", False)
+        if not isinstance(full, bool):
+            raise ValueError("full must be true or false")
         cfg = cls(
             orgs=tuple(_strings(data, "orgs")),
             extra_repos=tuple(_strings(data, "extra_repos")),
@@ -95,6 +110,7 @@ class Config:
             include=tuple(_strings(data, "include")),
             exclude=tuple(_strings(data, "exclude")),
             max_file_bytes=max_bytes,
+            full=full,
         )
         for repo in cfg.extra_repos:
             if repo.count("/") != 1:
@@ -230,16 +246,35 @@ class GitHub:
             raise GitHubError(f"{full_name}: not a repository")
         return data
 
+    def tree(self, repo: Repo) -> dict[str, tuple[str, int]] | None:
+        """path -> (git blob id, size) of every regular file of the default branch: one API call,
+        nothing downloaded. None when GitHub cut the list short (`truncated`, very large
+        repositories): their files are then read from the tarball."""
+        branch = quote(repo.branch, safe="")
+        data, _ = self._get_json(
+            f"{GITHUB_API}/repos/{repo.full_name}/git/trees/{branch}?recursive=1"
+        )
+        if not isinstance(data, dict) or not isinstance(data.get("tree"), list):
+            raise GitHubError(f"{repo.full_name}: not a git tree")
+        if data.get("truncated"):
+            return None
+        return {
+            str(e["path"]): (str(e["sha"]), int(e.get("size") or 0))
+            for e in data["tree"]
+            if e.get("type") == "blob" and e.get("mode") in ("100644", "100755")
+        }
+
     def files(
         self,
         repo: Repo,
         wants: Matcher,
         max_bytes: int | None,
         always: frozenset[str] = frozenset(),
+        only: frozenset[str] | None = None,
     ) -> Iterator[tuple[str, bytes]]:
         """(path, content) of each wanted regular file of the default branch, from one tarball
         streamed from codeload (nothing written to disk). Paths in `always` are yielded whatever
-        the globs and max_bytes say."""
+        the globs and max_bytes say; with `only`, nothing else is."""
         url = f"{CODELOAD}/{repo.full_name}/tar.gz/{quote(repo.branch, safe='')}"
         try:
             with self._client.stream("GET", url) as resp:
@@ -252,6 +287,8 @@ class GitHub:
                             continue
                         _, _, path = member.name.partition("/")  # "<name>-<branch>/<path>"
                         if not path or not (path in always or wants.wants(path)):
+                            continue
+                        if only is not None and path not in only:
                             continue
                         if path not in always and max_bytes is not None and member.size > max_bytes:
                             emit(
@@ -402,6 +439,19 @@ class RagApi:
         }
         return self._call("POST", "/ingest", data=form, files={"file": (filename, content, mime)})
 
+    def stored_blobs(self, repo: str) -> dict[str, str] | None:
+        """doc_id -> blob_sha of every stored document of one repository, in one call. None from a
+        rag-api that cannot return fields (before incremental runs): then every file is sent."""
+        body = self._call(
+            "POST",
+            "/documents/list",
+            json={"collection": COLLECTION, "filters": {"repo": repo}, "fields": ["blob_sha"]},
+        )
+        fields = body.get("fields")
+        if not isinstance(fields, dict):
+            return None
+        return {str(d): str((f or {}).get("blob_sha") or "") for d, f in fields.items()}
+
     def list_doc_ids(self, filters: dict[str, str] | None = None) -> list[str]:
         body = self._call(
             "POST", "/documents/list", json={"collection": COLLECTION, "filters": filters}
@@ -432,6 +482,36 @@ class Totals:
         self.errors.append(message)
 
 
+def changes(
+    github: GitHub, rag: RagApi, cfg: Config, repo: Repo, matcher: Matcher, pinned: frozenset[str]
+) -> tuple[frozenset[str], set[str]] | None:
+    """What an incremental run must send: the wanted paths whose blob id differs from the one
+    rag-api holds (new or changed), and the doc_ids of those that match (nothing to do). None when
+    the tree or the stored blob ids are not available: every file is sent then."""
+    try:
+        stored = rag.stored_blobs(repo.full_name)
+        tree = github.tree(repo) if stored is not None else None
+    except (RagError, GitHubError) as exc:
+        emit(logger, "repo_index_incremental_unavailable", repo=repo.full_name, error=str(exc))
+        return None
+    if stored is None or tree is None:
+        return None
+    changed: set[str] = set()
+    same: set[str] = set()
+    for path, (sha, size) in tree.items():
+        if path not in pinned:
+            if not matcher.wants(path) or size == 0:  # an empty file is never kept
+                continue
+            if cfg.max_file_bytes is not None and size > cfg.max_file_bytes:
+                continue
+        did = doc_id(repo, path)
+        if stored.get(did) == sha:
+            same.add(did)
+        else:
+            changed.add(path)
+    return frozenset(changed), same
+
+
 def index_repo(github: GitHub, rag: RagApi, cfg: Config, repo: Repo, totals: Totals) -> None:
     matcher = Matcher.for_repo(cfg, repo.full_name)
     started = time.monotonic()
@@ -450,8 +530,20 @@ def index_repo(github: GitHub, rag: RagApi, cfg: Config, repo: Repo, totals: Tot
         totals.fail(f"{repo.full_name}: listing playground documents: {exc}")
         return
     pinned = frozenset(d.removeprefix(prefix) for d in by_hand)
+    seen: set[str] = set()
+    plan = None if cfg.full else changes(github, rag, cfg, repo, matcher, pinned)
+    if plan is not None:
+        changed, same = plan
+        seen |= same  # unchanged: neither downloaded nor sent
+        counts["files"] += len(same)
+        counts["kept"] += len(same & by_hand)
+        counts["unchanged"] += len(same - by_hand)
     try:
-        files = list(github.files(repo, matcher, cfg.max_file_bytes, pinned))
+        if plan is not None and not plan[0]:
+            files = []  # nothing changed: the tarball is not downloaded
+        else:
+            only = plan[0] if plan is not None else None
+            files = list(github.files(repo, matcher, cfg.max_file_bytes, pinned, only))
     except GitHubError as exc:
         totals.fail(f"{repo.full_name}: {exc}")
         emit(
@@ -462,7 +554,6 @@ def index_repo(github: GitHub, rag: RagApi, cfg: Config, repo: Repo, totals: Tot
             error=str(exc),
         )
         return
-    seen: set[str] = set()
     for path, content in files:
         doc = document(repo, path, content)
         counts["files"] += 1
@@ -542,6 +633,8 @@ def index_repo(github: GitHub, rag: RagApi, cfg: Config, repo: Repo, totals: Tot
         "repo_index_repo",
         repo=repo.full_name,
         branch=repo.branch,
+        incremental=plan is not None,
+        downloaded=plan is None or bool(plan[0]),
         duration_s=round(time.monotonic() - started, 1),
         **counts,
     )
@@ -599,6 +692,8 @@ def main() -> int:
     try:
         with open(config_path, encoding="utf-8") as f:
             cfg = Config.from_json(f.read())
+        if os.environ.get("REPO_INDEX_FULL", "").strip().lower() in ("1", "true", "yes"):
+            cfg = dataclasses.replace(cfg, full=True)
     except (OSError, ValueError) as exc:
         emit(
             logger,

@@ -632,7 +632,7 @@ class JobManager:
             return
 
         principal_name = job.created_by
-        # The same name, title, source and base metadata as the nightly indexer, so this replaces
+        # The same name, title, source and base metadata as the hourly indexer, so this replaces
         # its entry instead of adding a second one; indexed_via makes it leave this one alone until
         # the file changes.
         base = document(repo, item.path, b"")

@@ -325,7 +325,7 @@ def _describe(
         supported=not reason,
         reason=reason,
         index=index,
-        indexed_by=("playground" if held.get("indexed_via") == PLAYGROUND else "nightly")
+        indexed_by=("playground" if held.get("indexed_via") == PLAYGROUND else "repo-index")
         if held
         else "",
     )

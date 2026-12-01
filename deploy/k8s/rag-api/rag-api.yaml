@@ -182,7 +182,7 @@ spec:
             # Where conversion results are kept; empty turns the playground off.
             - name: PLAYGROUND_DIR
               value: /var/lib/rag-playground
-            # The repositories it shows and the token it reads them with: the nightly indexer's (repo-index.yaml).
+            # The repositories it shows and the token it reads them with: the hourly indexer's (repo-index.yaml).
             - name: REPO_INDEX_CONFIG
               value: /etc/repo-index/config.json
             - name: GITHUB_TOKEN

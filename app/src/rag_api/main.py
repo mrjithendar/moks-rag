@@ -1003,8 +1003,24 @@ def create_app(
         payload: ListDocumentsRequest, request: Request, principal: Principal = AuthDep
     ) -> ListDocumentsResponse:
         principal.require_read(payload.collection)
-        doc_ids = await request.app.state.qdrant.list_doc_ids(payload.collection, payload.filters)
-        return ListDocumentsResponse(collection=payload.collection, doc_ids=doc_ids)
+        store: QdrantStore = request.app.state.qdrant
+        doc_ids = await store.list_doc_ids(payload.collection, payload.filters)
+        if not payload.fields:
+            return ListDocumentsResponse(collection=payload.collection, doc_ids=doc_ids)
+        for name in payload.fields:  # metadata only: never the text or the stored source
+            if name in _UNFILTERABLE or not _FILTER_KEY.match(name):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=f"fields: {name!r} is not a metadata field",
+                )
+        found = await store.document_fields(
+            payload.collection, payload.filters or {}, tuple(payload.fields)
+        )
+        return ListDocumentsResponse(
+            collection=payload.collection,
+            doc_ids=doc_ids,
+            fields={d: found[d] for d in doc_ids if d in found},
+        )
 
     # --- Hybrid RAG query endpoint ---
 

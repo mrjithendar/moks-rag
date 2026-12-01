@@ -247,6 +247,133 @@ def test_a_run_indexes_wanted_files_and_removes_what_is_gone() -> None:
     assert (again.indexed, again.unchanged, again.deleted) == (0, 4, 0)
 
 
+class TreeGitHub(FakeGitHub):
+    """GitHub with git/trees too: each file's blob id, the way an incremental run reads it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.truncated: set[str] = set()
+        self.fail_tree: set[str] = set()
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.github.com" and "/git/trees/" in request.url.path:
+            self.requests.append(str(request.url))
+            assert request.url.params["recursive"] == "1"
+            _, owner, name, _, _, branch = request.url.path.strip("/").split("/", 5)
+            key = f"{owner}/{name}/{unquote(branch)}"
+            if key in self.fail_tree:
+                return httpx.Response(502)
+            tree = [
+                {"path": p, "type": "blob", "mode": "100644", "sha": blob_sha(c), "size": len(c)}
+                for p, c in TARBALLS[key].items()
+            ]
+            tree += [
+                {"path": "LINK.md", "type": "blob", "mode": "120000", "sha": "s", "size": 9},
+                {"path": "docs", "type": "tree", "mode": "040000", "sha": "t"},
+            ]
+            return httpx.Response(200, json={"tree": tree, "truncated": key in self.truncated})
+        return super().handler(request)
+
+    def tarballs(self) -> list[str]:
+        return [u.split("codeload.github.com/", 1)[1] for u in self.requests if "codeload" in u]
+
+
+class FieldsRag(FakeRag):
+    """rag-api that answers POST /documents/list with `fields` (each document's blob_sha)."""
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and urlsplit(str(request.url)).path == "/documents/list":
+            body = json.loads(request.content)
+            if body.get("fields"):
+                filters = body.get("filters") or {}
+                ids = sorted(
+                    d
+                    for d, m in self.docs.items()
+                    if all(m.get(k) == v for k, v in filters.items())
+                )
+                fields = {d: {f: self.docs[d].get(f) for f in body["fields"]} for d in ids}
+                return httpx.Response(
+                    200, json={"collection": "github_repos", "doc_ids": ids, "fields": fields}
+                )
+        return super().handler(request)
+
+
+def test_an_incremental_run_downloads_and_sends_only_what_changed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh, rag = TreeGitHub(), FieldsRag()
+    cfg = Config.from_json(json.dumps(CONFIG))
+    first = run(*clients(gh, rag), cfg)
+    assert {d["doc_id"] for d in rag.ingests} == {  # nothing stored yet: as a full run
+        "mrjithendar/moks-rag/README.md",
+        "mrjithendar/moks-rag/docs/guide.md",
+        "mrjithendar/moks-rag/docs/spec.pdf",
+        "mrjithendar/jithendar.com/docs/knowledge.md",
+    }
+    assert (first.indexed, first.rejected, first.failed) == (4, 1, 0)
+
+    # Nothing changed: jithendar.com is not even downloaded. moks-rag is, for its whitespace-only
+    # empty.md, which rag-api never keeps: only that file is looked at again.
+    gh.requests.clear()
+    rag.ingests.clear()
+    again = run(*clients(gh, rag), cfg)
+    assert gh.tarballs() == ["mrjithendar/moks-rag/tar.gz/main"]
+    assert rag.ingests == [] and again.rejected == 1
+    assert (again.indexed, again.unchanged, again.deleted, again.failed) == (0, 4, 0, 0)
+
+    # One file changed, one deleted, one added: those alone.
+    moks = dict(TARBALLS["mrjithendar/moks-rag/main"])
+    moks["docs/guide.md"] = b"# Guide\n\nHow to ingest, now with retries.\n"
+    del moks["README.md"]
+    moks.pop("empty.md")
+    monkeypatch.setitem(TARBALLS, "mrjithendar/moks-rag/main", moks)
+    site = {**TARBALLS["mrjithendar/jithendar.com/master"], "docs/new.md": b"# New\n\nAdded.\n"}
+    monkeypatch.setitem(TARBALLS, "mrjithendar/jithendar.com/master", site)
+    gh.requests.clear()
+    rag.ingests.clear()
+    third = run(*clients(gh, rag), cfg)
+    assert sorted(d["doc_id"] for d in rag.ingests) == [
+        "mrjithendar/jithendar.com/docs/new.md",
+        "mrjithendar/moks-rag/docs/guide.md",
+    ]
+    assert rag.deleted == ["mrjithendar/moks-rag/README.md"]
+    assert (third.indexed, third.unchanged, third.deleted) == (2, 2, 1)
+
+    # Nothing changed anywhere now: no tarball at all, one API call per repository.
+    gh.requests.clear()
+    rag.ingests.clear()
+    quiet = run(*clients(gh, rag), cfg)
+    assert gh.tarballs() == [] and rag.ingests == []
+    assert sum("/git/trees/" in u for u in gh.requests) == 2
+    assert (quiet.indexed, quiet.unchanged, quiet.rejected) == (0, 4, 0)
+
+
+def test_every_file_is_sent_when_incremental_is_not_possible() -> None:
+    cfg = Config.from_json(json.dumps(CONFIG))
+    gh, rag = TreeGitHub(), FieldsRag()
+    run(*clients(gh, rag), cfg)
+    # A cut-short tree (very large repository), a failing tree call, `full` in the config: each
+    # downloads the repository and sends every file (rag-api answers "unchanged").
+    for setup in ("truncated", "fail_tree", "full"):
+        gh.requests.clear()
+        rag.ingests.clear()
+        if setup == "full":
+            totals = run(*clients(gh, rag), Config.from_json(json.dumps({**CONFIG, "full": True})))
+        else:
+            getattr(gh, setup).add("mrjithendar/moks-rag/main")
+            totals = run(*clients(gh, rag), cfg)
+            getattr(gh, setup).clear()
+        sent = {d["doc_id"] for d in rag.ingests if d["doc_id"].startswith("mrjithendar/moks-rag/")}
+        assert len(sent) == 3, setup  # README, guide and the PDF, again
+        assert totals.failed == 0 and rag.deleted == [], setup
+    # An older rag-api (no `fields`): FakeRag; every file is sent, as before.
+    gh2, old = TreeGitHub(), FakeRag()
+    run(*clients(gh2, old), cfg)
+    assert not any("/git/trees/" in u for u in gh2.requests)
+    with pytest.raises(ValueError, match="full must be"):
+        Config.from_json(json.dumps({**CONFIG, "full": "yes"}))
+
+
 def test_nothing_is_deleted_when_the_org_listing_fails() -> None:
     gh, rag = FakeGitHub(), FakeRag()
     gh.fail_listing = True
@@ -331,7 +458,7 @@ def test_a_changed_playground_file_is_converted_again_and_a_removed_one_deleted(
     }
     totals = run(*clients(gh, rag), Config.from_json(json.dumps(CONFIG)))
     sent = {d["doc_id"]: d["metadata"] for d in rag.ingests}
-    # Matched by the globs: the ordinary nightly document again, no longer marked.
+    # Matched by the globs: the ordinary indexer's document again, no longer marked.
     assert "indexed_via" not in sent[f"{repo}/README.md"]
     # Not matched: converted again, and still marked so the next run does not delete it.
     assert sent[f"{repo}/data/sheet.xlsx"]["indexed_via"] == "playground"

@@ -45,9 +45,13 @@ metadata:
     app.kubernetes.io/part-of: rag
 automountServiceAccountToken: false
 ---
-# Nightly at 02:00 UTC (change `schedule` as you like). One run at a time; a failed run is not retried by Kubernetes:
-# the next night sends what failed again. Its logs are JSON lines: one `repo_index_repo` per repository and a
-# `repo_index_done` summary (files, indexed, unchanged, rejected, failed, deleted, errors).
+# Every hour, on the hour (change `schedule` as you like). Each run is incremental: per repository one GitHub API call
+# (the file list with git blob ids) against the blob ids rag-api holds; only new or changed files are downloaded (one
+# tarball, only for a repository where something changed) and sent, and nothing at all when nothing changed. With
+# "full": true in the config (or REPO_INDEX_FULL=true) every file is sent, as before. One run at a time (Forbid: a run
+# still going makes the next hour wait); a failed run is not retried by Kubernetes: the next one sends what failed.
+# Its logs are JSON lines: one `repo_index_repo` per repository (incremental, downloaded, files, indexed, unchanged,
+# rejected, failed, deleted) and a `repo_index_done` summary.
 # No resources set: Gatekeeper only warns (require-memory-limits); add them here when you want them.
 apiVersion: batch/v1
 kind: CronJob
@@ -58,7 +62,7 @@ metadata:
     app: repo-index
     app.kubernetes.io/part-of: rag
 spec:
-  schedule: "0 2 * * *"
+  schedule: "0 * * * *"
   timeZone: "Etc/UTC"
   concurrencyPolicy: Forbid
   jobTemplate:
