@@ -6,4 +6,4 @@ kind: Component
 images:
   - name: ghcr.io/mrjithendar/moks-rag-api
     newName: ghcr.io/mrjithendar/moks-rag-api
-    newTag: 3c757831c29dfe3c0cb9dece1d6bdac9a3418bd8
+    newTag: 0854278d00c333c82d6fd70cbf8ff846dcb9ed11
