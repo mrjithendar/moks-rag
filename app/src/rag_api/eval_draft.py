@@ -1,4 +1,4 @@
-"""Draft an eval set for a collection from what it holds (README "Eval sets"). The fast model
+"""Draft an eval set for a collection from what it holds (docs/ML.md "Eval sets"). The fast model
 (FAST_LLM_MODEL, Haiku) writes the questions through rag-api's POST /eval/draft; the owner reviews
 them and confirms the set, and only then does any model train on it.
 
@@ -179,7 +179,7 @@ def render(draft: Draft, today: str) -> str:
         f"{len(draft.questions)} questions, {draft.no_answer} no-answer ({asked}),",
         f"# written by {draft.model or 'FAST_LLM_MODEL'} through rag-api's POST /eval/draft on "
         f"{today} by `python -m rag_api.eval_draft`.",
-        '# No model trains on it until you confirm it (README "Eval sets"):',
+        '# No model trains on it until you confirm it (docs/ML.md "Eval sets"):',
         "#   1. Answerable: does the `expected` document answer the question? If not, fix the "
         "question or drop it.",
         "#      If a `pool` document answers it too, add that one to `expected` (any one counts "

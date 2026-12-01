@@ -1,5 +1,5 @@
 """Model kind router: which collections a search that names none (`"collection": "auto"`) reads
-(README "ML models"). One model for every collection ("*").
+(docs/ML.md "Models"). One model for every collection ("*").
 
 Rule: every collection the caller may read, searched alike, the hits merged by dense score.
 

@@ -1,0 +1,70 @@
+# Training runs asked for with POST /ml/run (docs/ML.md "Run now"): rag-api only records the request in rag_ml_runs;
+# this CronJob looks every minute and, when one waits and no run is in progress, runs it in its own pod
+# (`python -m rag_api.ml --requested`, the rag-ml image, rag-ml's ServiceAccount, token and database). Nothing here
+# may create Jobs or talk to the Kubernetes API: a request is a database row. With nothing waiting, the pod prints
+# one line and ends within seconds. Suspend this CronJob to stop serving requests (POST /ml/run still records them).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: rag-ml-requests
+  namespace: rag
+  labels:
+    app: rag-ml-requests
+    app.kubernetes.io/part-of: rag
+spec:
+  schedule: "* * * * *"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app: rag-ml-requests
+            app.kubernetes.io/part-of: rag
+        spec:
+          serviceAccountName: rag-ml
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: rag-ml
+              # The rag-ml image: ../rag-api-image maps this placeholder to ghcr.io/mrjithendar/moks-rag-api:<sha>-ml.
+              image: moks-rag-ml
+              imagePullPolicy: IfNotPresent
+              command: ["python", "-m", "rag_api.ml", "--requested"]
+              env:
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgres-rag-credentials
+                      key: uri
+                      optional: true
+                - name: RAG_URL
+                  value: "http://rag-api.rag.svc.cluster.local:8000"
+                - name: RAG_ML_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: rag-ml-rag
+                      key: RAG_ML_TOKEN
+                      optional: true
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {}

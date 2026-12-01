@@ -1,5 +1,5 @@
 """Model kind ranker (rag_api/ml/models/ranker.py): its features, LightGBM's trees in numpy, NDCG
-and the sign test, and searches ordered by it (README "ML models"). The trainer against a database
+and the sign test, and searches ordered by it (docs/ML.md "Models"). The trainer against a database
 is in test_db.py."""
 
 from __future__ import annotations

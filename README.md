@@ -54,7 +54,7 @@ moks-rag/
 │   │   ├── eval_sets/     # question sets shipped in the image (cms_content.yaml); README "Eval sets"
 │   │   ├── db.py          # database rag: migrations, query log, feedback, eval metrics (README "ML data")
 │   │   ├── migrations/    # numbered SQL files, applied once each
-│   │   └── ml/            # models (README "ML models"): registry (rag-api), train + job (python -m rag_api.ml)
+│   │   └── ml/            # models (docs/ML.md): registry (rag-api), train + job (python -m rag_api.ml), runs
 │   ├── scripts/           # rerank_reference.py (by hand, when the reranker model changes)
 │   ├── tests/             # unit and API tests; e2e/ (browser), frontend/ (node), integration/ (live docling)
 │   ├── Dockerfile          # targets runtime (rag-api, the default) and ml (the rag-ml image)
@@ -74,7 +74,7 @@ moks-rag/
 │   │   ├── qdrant/              # Qdrant's routing.yaml (/qdrant); Qdrant itself is the Helm chart in moks-rag-qdrant
 │   │   ├── repo-index/          # what to index from GitHub + the nightly CronJob
 │   │   ├── rag-eval/            # the retrieval evaluation CronJob (weekly; also started by hand)
-│   │   ├── rag-ml/              # the training CronJob (rag-ml image, weekly)
+│   │   ├── rag-ml/              # the training CronJobs (rag-ml image): weekly, and POST /ml/run's (every minute)
 │   │   ├── rag-secrets.sealed-secret.yaml.template
 │   │   └── rag-secrets.external-secret.yaml.template
 │   ├── k8s-contabo/
@@ -89,6 +89,7 @@ moks-rag/
 │       ├── qdrant-app.yaml
 │       ├── qdrant-values.yaml
 │       └── qdrant-values-contabo.yaml  # local-path instead of hcloud-volumes
+├── docs/ML.md                           # the models: rules, eval sets, data, training, run now, metrics, alerts
 ├── scripts/
 │   └── issue-service-token.sh           # give one caller its own token (README "Access")
 └── .github/workflows/
@@ -178,7 +179,7 @@ Pushing changes under `deploy/argocd/**` to `main` (or triggering `Deploy ArgoCD
 
 Each component is its own Application: `moks-rag-namespace` (the namespace and its mesh policies), `moks-rag-bge-m3`,
 `moks-rag-docling-serve`, `moks-rag-litellm`, `moks-rag-api`, `moks-rag-repo-index`, `moks-rag-eval` (the
-retrieval evaluation, [below](#retrieval-evaluation)), `moks-rag-ml` (the training job, [ML models](#ml-models)),
+retrieval evaluation, [below](#retrieval-evaluation)), `moks-rag-ml` (the training job, [ML models](docs/ML.md#models)),
 `moks-rag-open-webui` and `moks-rag-qdrant` (the Helm chart plus
 `deploy/k8s/qdrant`, its route). They replaced the single `moks-rag-stack`: the
 workflow deletes that one first, after removing its finalizer, so nothing it ran is deleted and the new Applications
@@ -660,13 +661,14 @@ Each repository logs a `repo_index_repo` line (files, indexed, unchanged, reject
 | `POST /ingest` | write on `collection` | JSON or multipart (`file` via docling-serve). **`doc_id` is required**: sending the same `doc_id` again replaces the document. The answer has `unchanged: true` when the stored version was identical (nothing embedded or written). A chunk too long for bge-m3's context is refused with 422 instead of being embedded from its start only. A file docling-serve does not convert completely (a page it cannot parse, a document timeout) is refused with 422 too: nothing is indexed and a stored version stays. |
 | `DELETE /documents/{doc_id}?collection=…` | write | **`collection` is required** (`all` = every collection the caller may write). `doc_id` may contain `/`. Also `DELETE /documents?doc_id=…&collection=…`. |
 | `POST /documents/list` | read | `{collection, filters}` → `{doc_ids}`: every stored doc_id, or those whose metadata matches every filter exactly (a syncing caller finds what it no longer has). |
-| `POST /query` | read | Each source has `score` (rank fusion: orders one answer only), **`dense_score`** (cosine similarity, comparable across queries) and `rerank_score` when the reranker ran. `min_dense_score` drops chunks below a cosine floor. `filters` match payload fields exactly (not `text` or `document*`; the first filter on a field indexes it). `model` must be `DEFAULT_LLM_MODEL` or `FAST_LLM_MODEL`. `rerank`: `default` (the deployment's `RERANKER_ENABLED`), `off` (any reader), `on` (needs `"eval"`); `rerank_candidates` (needs `"eval"`) overrides `RERANKER_CANDIDATES` for the search. `fusion_weights` (needs `"eval"`), `[dense, sparse]`, fuses this search by weighted RRF (`[1, 1]` = plain RRF) and `include_fusion_lists` (needs `"eval"`) returns the two candidate lists that were fused. `collection: "auto"` searches without naming a collection: the router's one collection when it is confident, otherwise every collection the caller may read, merged by dense score ([router](#router)); `route` (needs `"eval"`) forces `all` or one collection. Every source says its `collection`, and `ranker_score` when the ranker ordered them. The answer says `reranker` (applied, off, unavailable, busy, timeout, error), `rerank_candidates` (how many it read), `timings_ms` (`embed_query`, `search`, and `rerank` when the model ran), `request_id` (the caller's `X-Request-ID` or rag-api's own; `POST /feedback` refers to it), `min_dense_score` (the floor applied), `fusion_weights` (the RRF weights applied; `null` = plain RRF), `fusion_lists` (when asked), for `"auto"` `collections`, `route` and `searched` (per collection: hits, floor, fusion), and `ml` (what decided each model-backed step, [ML models](#ml-models)). Without a `min_dense_score` or `fusion_weights` of its own, a search uses the model of that kind when it is active. |
+| `POST /query` | read | Each source has `score` (rank fusion: orders one answer only), **`dense_score`** (cosine similarity, comparable across queries) and `rerank_score` when the reranker ran. `min_dense_score` drops chunks below a cosine floor. `filters` match payload fields exactly (not `text` or `document*`; the first filter on a field indexes it). `model` must be `DEFAULT_LLM_MODEL` or `FAST_LLM_MODEL`. `rerank`: `default` (the deployment's `RERANKER_ENABLED`), `off` (any reader), `on` (needs `"eval"`); `rerank_candidates` (needs `"eval"`) overrides `RERANKER_CANDIDATES` for the search. `fusion_weights` (needs `"eval"`), `[dense, sparse]`, fuses this search by weighted RRF (`[1, 1]` = plain RRF) and `include_fusion_lists` (needs `"eval"`) returns the two candidate lists that were fused. `collection: "auto"` searches without naming a collection: the router's one collection when it is confident, otherwise every collection the caller may read, merged by dense score ([router](docs/ML.md#router)); `route` (needs `"eval"`) forces `all` or one collection. Every source says its `collection`, and `ranker_score` when the ranker ordered them. The answer says `reranker` (applied, off, unavailable, busy, timeout, error), `rerank_candidates` (how many it read), `timings_ms` (`embed_query`, `search`, and `rerank` when the model ran), `request_id` (the caller's `X-Request-ID` or rag-api's own; `POST /feedback` refers to it), `min_dense_score` (the floor applied), `fusion_weights` (the RRF weights applied; `null` = plain RRF), `fusion_lists` (when asked), for `"auto"` `collections`, `route` and `searched` (per collection: hits, floor, fusion), and `ml` (what decided each model-backed step, [ML models](docs/ML.md#models)). Without a `min_dense_score` or `fusion_weights` of its own, a search uses the model of that kind when it is active. |
 | `GET /v1/models`, `POST /v1/chat/completions` | read on the model's collection | OpenAI-compatible, for Open WebUI. Follow-ups are rewritten into a standalone search query with `FAST_LLM_MODEL` (`CONDENSE_FOLLOWUPS`). Open WebUI's background tasks (title, tags, follow-ups: messages starting `### Task:`) skip retrieval and use `FAST_LLM_MODEL`. |
 | `GET /admin/collections`, `POST /admin/collections/{name}/rebuild`, `…/promote`, `DELETE /admin/physical/{name}` | admin | [Index versions](#index-versions). |
-| `POST /feedback` | read on `collection` | `{request_id, collection, doc_id, label: relevant\|partly_relevant\|not_relevant, chunk_id?, source?, note?}`: one judgement per search, document and `source` (sending it again replaces it). 503 without a database ([ML data](#ml-data)). |
+| `POST /feedback` | read on `collection` | `{request_id, collection, doc_id, label: relevant\|partly_relevant\|not_relevant, chunk_id?, source?, note?}`: one judgement per search, document and `source` (sending it again replaces it). 503 without a database ([ML data](docs/ML.md#data)). |
 | `POST /eval/embed`, `POST /eval/route-labels` | `"eval"` | The router's training data: `{texts: [...]}` → dense query vectors, computed as searches compute them; `{queries: [...]}` → `FAST_LLM_MODEL`'s label for each, the collection that answers it or `none` (502 when its reply is not the JSON asked for). |
-| `POST /eval/draft` | read on `collection` and `"eval"` | `{collection, kind: answerable\|no-answer, doc_id?, pick?, count?}`: `FAST_LLM_MODEL` drafts eval questions from one stored passage of `doc_id` (answerable; `chunk_index` says which) or from the collection's doc_ids (no-answer). 404 for a missing document or an empty collection, 502 when the model's reply is not the JSON asked for ([Eval sets](#eval-sets)). |
-| `GET /ml/models`, `PUT /ml/models/{kind}` | `"ml"` or admin | The model registry: per kind and collection what searches use (model or rule, and why), the override and the versions; set an override `{override: auto\|rule\|model, collection: "*"\|<collection>}`, live ([ML models](#ml-models)). |
+| `POST /eval/draft` | read on `collection` and `"eval"` | `{collection, kind: answerable\|no-answer, doc_id?, pick?, count?}`: `FAST_LLM_MODEL` drafts eval questions from one stored passage of `doc_id` (answerable; `chunk_index` says which) or from the collection's doc_ids (no-answer). 404 for a missing document or an empty collection, 502 when the model's reply is not the JSON asked for ([Eval sets](docs/ML.md#eval-sets)). |
+| `GET /ml/models`, `PUT /ml/models/{kind}` | `"ml"` or admin | The model registry: per kind and collection what searches use (model or rule, and why), the override and the versions; set an override `{override: auto\|rule\|model, collection: "*"\|<collection>}`, live ([ML models](docs/ML.md#models)). `GET` also lists the latest training runs (`runs`). |
+| `POST /ml/run` | `"ml"` or admin | `{kinds?: [...]}` (empty = every kind): asks for a training run now. 202 with the `rag_ml_runs` row (`status: requested`), or the request already waiting (`queued: false`); CronJob `rag-ml-requests` runs it within a minute ([Run now](docs/ML.md#run-now)). 422 for an unknown kind, 503 without a database. |
 | `GET /admin/reranker` | `"eval"` or admin | The reranker's switch, model (loaded, load error) and limits, and where rag-api runs: CPU architecture, int8 CPU features, container CPU limit, the node's CPUs ([Retrieval evaluation](#retrieval-evaluation)). |
 
 Prompts: the system prompt is fixed per model; retrieved chunks go in the user turn inside `<documents><document doc_id=… title=… section=… url=…>` (`url` when the document's metadata has an `https://` one) and the system prompt says they are data, not instructions (retrieved text can come from third-party pages, e.g. `seo_intel`).
@@ -675,7 +677,7 @@ Errors name the dependency that failed: `503` unreachable, `504` too slow, `429`
 
 ## Access: per-service tokens
 
-Every caller can get its own token, limited by the access policy in `deploy/k8s/rag-api/rag-api.yaml` (ConfigMap `rag-api-access`): `moks-cms` writes `cms_content`; `moks-seo-agent` writes `seo_intel` and reads `cms_content`; `moks-sre-agent` writes `sre_knowledge`; `repo-indexer` writes `github_repos`; `rag-playground` signs in to the Docling Playground and writes `github_repos`; `open-webui` reads everything; `rag-eval` (the evaluation job) reads everything and has `"eval"`: it may force the reranker on or off per search, read `GET /admin/reranker` and draft eval questions (`POST /eval/draft`); `rag-ml` (the training job) reads everything and has `"eval"` (it sets `fusion_weights` and an `"auto"` search's `route`, reads the fusion lists, embeds and labels queries); `rag-admin` may use `/admin/*` (admin implies `"eval"` and `"ml"`). `"ml": true` lets a service read the model registry and set overrides without index admin (moks-cms's ML card, later). With its own token, a caller's logs and metrics carry the token's service, whatever `X-Service-Name` says.
+Every caller can get its own token, limited by the access policy in `deploy/k8s/rag-api/rag-api.yaml` (ConfigMap `rag-api-access`): `moks-cms` writes `cms_content` and has `"ml"`; `moks-seo-agent` writes `seo_intel` and reads `cms_content`; `moks-sre-agent` writes `sre_knowledge`; `repo-indexer` writes `github_repos`; `rag-playground` signs in to the Docling Playground and writes `github_repos`; `open-webui` reads everything; `rag-eval` (the evaluation job) reads everything and has `"eval"`: it may force the reranker on or off per search, read `GET /admin/reranker` and draft eval questions (`POST /eval/draft`); `rag-ml` (the training job) reads everything and has `"eval"` (it sets `fusion_weights` and an `"auto"` search's `route`, reads the fusion lists, embeds and labels queries); `rag-admin` may use `/admin/*` (admin implies `"eval"` and `"ml"`). `"ml": true` lets a service read the model registry, set overrides and ask for training runs without index admin: `moks-cms` has it for its ML card ([docs/ML.md](docs/ML.md)). With its own token, a caller's logs and metrics carry the token's service, whatever `X-Service-Name` says.
 
 The 0.1.0 shared `RAG_BEARER_TOKEN` keeps full access while `RAG_SHARED_TOKEN_ENABLED` is `"true"`, so nothing breaks during the move. To move one caller (no code change in the caller: each one already reads its token from its own Secret):
 
@@ -721,8 +723,8 @@ All of these are empty in `deploy/k8s/rag-api/rag-api.yaml`, which means **no li
 | `MAX_UPLOAD_BYTES` | largest `/ingest` body (413 above it) |
 | `DOCLING_TIMEOUT_SECONDS` | one file conversion in docling-serve (rag-api polls its async API, so no single HTTP request waits for the whole conversion) |
 | `MAX_HISTORY_MESSAGES` | earlier chat messages forwarded to the model |
-| `DEFAULT_MIN_DENSE_SCORE` | cosine floor for chat retrieval (requests can send `min_dense_score`); an active `min_dense_score` model replaces it ([ML models](#ml-models)) |
-| `QUERY_LOG_RETENTION_DAYS` | days query log and feedback rows are kept ([ML data](#ml-data)) |
+| `DEFAULT_MIN_DENSE_SCORE` | cosine floor for chat retrieval (requests can send `min_dense_score`); an active `min_dense_score` model replaces it ([ML models](docs/ML.md#models)) |
+| `QUERY_LOG_RETENTION_DAYS` | days query log and feedback rows are kept ([ML data](docs/ML.md#data)) |
 | `EVAL_RECALL_FLOORS` | Recall@3 alert floor per collection, JSON `{"cms_content": <floor>}`: `RagEvalRecallBelowFloor` fires under it |
 | `RERANKER_ENABLED`, `RERANKER_CANDIDATES`, `RERANKER_TIMEOUT_MS`, `RERANKER_MAX_CONCURRENT`, `RERANKER_THREADS` | the optional cross-encoder (`cross-encoder/ms-marco-MiniLM-L6-v2` int8, baked into the image, same model and pins as moks-seo-agent). Off; switch it on only when CronJob rag-eval's verdict passes ([Retrieval evaluation](#retrieval-evaluation)), measured with the values you will deploy. rag-api's CPU limit is 2 for it. With `RERANKER_THREADS` empty, ONNX Runtime picks its thread count from the node's CPUs, which can be more than the container's limit (`GET /admin/reranker` shows both). |
 
@@ -742,7 +744,8 @@ rag-api serves Prometheus metrics on `:9464` (`METRICS_PORT`), never routed by t
 | `rag_api_reranks_total{outcome}` | reranker outcomes per search (applied, off, unavailable, busy, timeout, error) |
 | `rag_api_ml_decisions_total{kind,collection,mode}` | searches that consulted a model kind, by what they used: `model`, `rule`, or `request` (their own value) |
 | `rag_api_ml_fallbacks_total{kind,collection}` | searches where the model's (or the request's) value failed and the rule was used instead (`fusion_weights`: Qdrant refused the weights; `router`: the router could not route; `ranker`: it could not score) |
-| `rag_api_db_writes_total{table,outcome}` | rows written to database `rag` ([ML data](#ml-data)); `error` never fails a search |
+| `rag_ml_model_in_use`, `rag_ml_metric`, `rag_ml_version_age_seconds`, `rag_ml_fallback`, `rag_ml_last_run_timestamp_seconds`, `rag_ml_runs_waiting` | the model registry and the training runs; alerts `RagMlModelFallback`, `RagMlSearchFallbacks`, `RagMlRunFailed` ([Metrics and alerts](docs/ML.md#metrics-and-alerts)) |
+| `rag_api_db_writes_total{table,outcome}` | rows written to database `rag` ([ML data](docs/ML.md#data)); `error` never fails a search |
 | `rag_api_db_up`, `rag_eval_recall_at_3{collection}`, `rag_eval_last_run_timestamp_seconds{collection}`, `rag_eval_recall_at_3_floor{collection}` | read from the database at each scrape (only with `DATABASE_URL`): it answered; the latest live eval run's Recall@3 and when it finished; your alert floor |
 
 The stage histogram has a bucket boundary at 0.4 s, the reranker's activation limit, so whether live reranks stay under
@@ -767,7 +770,7 @@ no access line, no httpx line for the Qdrant call `/ready` makes. They are still
 `python -m rag_api.eval` asks a running rag-api a question set (`POST /query` with `include_answer: false`, so no LLM
 cost) and reports Recall@k, MRR, per type and tag, misses, what no-answer questions got back (with `dense_score`, to
 calibrate `min_dense_score`), and the server-side time of each step. Question sets shipped in the image
-(`app/src/rag_api/eval_sets/`, [Eval sets](#eval-sets)): **`cms_content`**, moks-seo-agent's 95-question blog set (11
+(`app/src/rag_api/eval_sets/`, [Eval sets](docs/ML.md#eval-sets)): **`cms_content`**, moks-seo-agent's 95-question blog set (11
 no-answer), copied from moks-cms (`seo-agent/app/data/rag_eval.yaml` at e390cba, the file's header says how); copy it
 again when it changes there. Run it before and after any retrieval change (chunking, reranker, floor) and compare. The
 report's `eval_set_status` says whether the set is confirmed; a draft can be measured, but trains nothing.
@@ -779,7 +782,7 @@ and a rerank p95 under 400 ms**. CronJob `rag-eval` (`deploy/k8s/rag-eval/rag-ev
 `moks-rag-eval`) measures both on rag-api as it runs, with no restart: every question with the reranker off, then
 forced on for those searches only (`"rerank": "on"`, allowed to its token by `"eval"`), one question at a time. Each
 on-pass gets a verdict: **pass**, **fail**, or **inconclusive** when some searches were not reranked (timeout, busy,
-unavailable). It runs every Sunday at 05:17 UTC (also the `live` pass, stored in [ML data](#ml-data)) and whenever you
+unavailable). It runs every Sunday at 05:17 UTC (also the `live` pass, stored in [ML data](docs/ML.md#data)) and whenever you
 start it.
 
 Once, before the first run:
@@ -846,309 +849,13 @@ RAG_EVAL_TOKEN=... python -m rag_api.eval --questions cms_content --compare-rera
 `--questions` also takes a file (`--doc-id-template 'blog:{slug}'` for one with `slugs`); `python -m rag_api.eval -h`
 lists every option.
 
-## Eval sets
-
-A collection's eval set is `app/src/rag_api/eval_sets/<collection>.yaml` (format in `rag_api/eval.py`'s docstring):
-questions, the documents that answer each (`expected`, any one counts), and no-answer questions the collection must
-not answer convincingly. Models learn and are judged on it, so **a set counts only once you confirmed it**:
-`status: confirmed` in the file. A draft (`status: draft`) or a file without `status` trains nothing: every model
-kind registers `collecting_data` for that collection, saying why (`ml/evalset.py`). A confirmed set also needs at least
-40 questions with at least 6 no-answer (moks-cms's rule).
-
-| Collection | Set | Written by | Status |
-| --- | --- | --- | --- |
-| `cms_content` | `cms_content.yaml`, 95 questions, 11 no-answer | by hand in moks-cms (copied, header says from where) | confirmed |
-| `github_repos` | none yet | to draft once repo-index has indexed (its first night on Contabo) | - |
-| `seo_intel` | none yet | to draft once seo-agent has synced it | - |
-| `sre_knowledge` | none yet | to draft once MOKS SRE writes it again (not deployed on Contabo) | - |
-
-**Drafting** (`python -m rag_api.eval_draft`, CronJob `rag-eval-draft`, suspended). For each collection without a
-confirmed set that holds documents, `FAST_LLM_MODEL` (Haiku) drafts the questions through `POST /eval/draft`; rag-api
-makes the LLM call with its own LiteLLM key (`rag_api_llm_tokens_total{purpose="eval_draft"}`):
-
-- **answerable**: one question per document, from one chunk of it (chunks chosen by sha256 of the doc_id, not at
-  random), worded as a reader would ask and not copied from the passage; `expected` is that document,
-  `drafted_from` the chunk. With fewer documents than questions, each document's next chunk in turn.
-- **no-answer**: one call shown every doc_id of the collection, asking for near misses on its subject.
-- **pool**: each question searched once (no floor, reranker off), its first 5 distinct documents: what you review it
-  against. rag-eval's searches are never in the query log.
-
-The counts are yours: `EVAL_DRAFT_ANSWERABLE` and `EVAL_DRAFT_NO_ANSWER` in `deploy/k8s/rag-eval/rag-eval-draft.yaml`
-(empty: the job refuses). Draft more than 40 and 6, since review drops some. Run it, then read the log: it is the YAML,
-one file per collection after a `# file:` comment.
-
-```bash
-kubectl -n rag create job --from=cronjob/rag-eval-draft rag-eval-draft-$(date +%s)   # or Argo CD: Create Job
-kubectl -n rag logs job/rag-eval-draft-<n> > drafts.yaml
-# by hand, against a port-forwarded rag-api, into the repository:
-RAG_EVAL_TOKEN=... python -m rag_api.eval_draft --collection github_repos --answerable 48 --no-answer 8 \
-  --out app/src/rag_api/eval_sets
-```
-
-**Reviewing** (the rules are on top of every draft): an answerable question stays only if its `expected` document
-answers it, and any `pool` document that answers it too joins `expected`; a no-answer question stays only if no
-document answers it. Never drop or reword a question because the search misses it: the set measures the search and
-must not be tuned to it (pooling the top documents is how the expected answers are completed, not a filter). Then set
-`status: confirmed`, `confirmed_by`, `confirmed_at`, and commit the file in a PR. From the next `rag-ml` run on, the
-model kinds train and are judged on that collection.
-
-## ML data
-
-What the ML layer learns from and is judged by lives in moks-rag's own database **`rag`** on the shared CloudNativePG
-cluster (`postgres-db/postgres-cluster`, through PgBouncer in session mode). k8s-deployments creates it, with its own
-login role and Secret `rag/postgres-rag-credentials` (`postgres_databases.rag` in `vars/contabo-k3s.tfvars`, with
-`secret_name`, because namespace `rag` already holds LiteLLM's `postgres-db-credentials`), when its **Create Contabo
-k3s** workflow runs (infrastructure only). rag-api and CronJob rag-eval read `DATABASE_URL` from that Secret's `uri`.
-It is optional: without it rag-api runs as before and records nothing.
-
-The database is never in a search's way. rag-api starts and serves while PostgreSQL is down; a search's log row is
-written by a background task after the answer, and a failed write is counted (`rag_api_db_writes_total{outcome="error"}`)
-and logged once when writing starts or stops working, never raised. Only `POST /feedback` waits for the database, and
-answers 503 (`dependency: postgres`) when it does not answer.
-
-| Table | Written by | What |
-| --- | --- | --- |
-| `rag_query_log` | rag-api, every search (`POST /query`, chat) while `QUERY_LOG_ENABLED`, except `QUERY_LOG_EXCLUDE_SERVICES` | `request_id`, service (the token's owner), endpoint, collection, the query (chat: the standalone search query), `top_k`, floor, filters; `results`: per returned chunk its rank, its place before the ranker (`position`), `doc_id`, collection, chunk, fused, dense, rerank and ranker scores; `decisions` (reranker outcome, forced or not, candidates, what decided the floor, fusion and, for `"auto"`, the route); `timings` |
-| `rag_feedback` | `POST /feedback` | grade 2 relevant, 1 partly, 0 not relevant, per search (`request_id`), service, document and `source` |
-| `rag_eval_runs` | `rag_api.eval --store` (CronJob rag-eval, weekly) | one row per pass: `live` (rag-api's settings), `rerank-off`, `rerank-on[@N]` with the verdict; metrics, the server's reranker status, the model check |
-| `rag_ml_models`, `rag_ml_overrides` | the training job (CronJob rag-ml) and `PUT /ml/models/{kind}` | every trained version with its held-out metrics and the rule's, and the owner's overrides ([ML models](#ml-models)) |
-| `rag_ml_labels` | the training job | teacher labels (the router's: which collection answers a query), keyed by the text's sha256, never the text, so no text is labelled twice; delete a kind's rows to label again |
-
-**Training reads features as serving saw them.** A search's scores are stored with it and never recomputed, so a model
-trained later learns from what was known at query time. Feedback counts only together with its logged search (same
-`request_id`, service and collection): judge your own searches. A judgement of a search that was not logged (query log
-off, excluded, past retention) is kept but never used. The eval and training jobs' searches are excluded
-(`["rag-eval", "rag-ml"]`): their questions must not become training data.
-
-**Privacy.** `rag_query_log` holds query text: what moks-cms, seo-agent and moks-sre search, and the searches behind
-Open WebUI chats. `QUERY_LOG_ENABLED` is `"true"` in `deploy/k8s/rag-api/rag-api.yaml`; `QUERY_LOG_RETENTION_DAYS` is
-empty, so rows are kept until you set a number (then rows of both tables older than that are deleted at start-up and
-daily). The shared cluster has no backups yet (k8s-deployments `postgres_backups` unset).
-
-**Migrations** are the numbered files in `app/src/rag_api/migrations/`, applied in order, once each
-(`rag_schema_migrations`), in one transaction under an advisory lock, by whoever connects first: rag-api at start-up (in
-the background, retried until the database answers), the eval job before it stores, or by hand:
-`DATABASE_URL=... python -m rag_api.db migrate`. Never edit a released file; add the next number.
-
-**Metrics and alerts.** CronJob pods end before Prometheus scrapes them, so rag-api reads the latest stored live run at
-each scrape and exports `rag_eval_recall_at_3{collection}` and `rag_eval_last_run_timestamp_seconds{collection}`, plus
-`rag_api_db_up` and your floors (`EVAL_RECALL_FLOORS`) as `rag_eval_recall_at_3_floor{collection}`. Alerts (k8s-deployments
-`deploy/minikube/observability/prometheus/files/alerts.yml`, group `rag-data`):
-
-| Alert | When |
-| --- | --- |
-| `RagEvalNotRunning` | no live eval run stored for 14 days (twice the weekly schedule) |
-| `RagEvalRecallBelowFloor` | the latest live Recall@3 is under your floor; never without `EVAL_RECALL_FLOORS` |
-| `RagDatabaseUnreachable` | rag-api has a `DATABASE_URL` but the database has not answered its scrapes for 15 minutes |
-| `RagDataLayerFailing` | rows of a table failed to be written in the last hour |
-
-**Reading it:** pgAdmin (`https://jithendar.com/postgres/`, database `rag`), or
-
-```bash
-kubectl -n postgres-db exec -it "$(kubectl -n postgres-db get cluster postgres-cluster -o jsonpath='{.status.currentPrimary}')" \
-  -c postgres -- psql -d rag -c "select at, collection, config, metrics->'all'->>'recall@3' as r3, verdict->'verdict'->>'decision' as verdict from rag_eval_runs order by at desc limit 12"
-```
-
 ## ML models
 
-moks-rag's models follow the rules of moks-cms's (seo-agent `app/seo_ml/`, its docs/seo/ML.md):
-
-- Every model has a **rule fallback**. A version is **active only if it beat its rule on held-out data**, and only for a
-  collection that has its own confirmed eval set ([Eval sets](#eval-sets)).
-- **Stale means the rule**: a version older than 14 days (two weekly runs) is not used.
-- You **override** each model live: `auto` (the activation rule), `rule`, `model`.
-- **No training in a request or in rag-api**: CronJob `rag-ml` trains, rag-api only loads.
-- Models are **numpy arrays** (npz loaded with `allow_pickle=False`), never pickle.
-- **A search never fails because of a model**: it falls back to the rule and says why.
-
-**Model kinds.** Each is a module in `app/src/rag_api/ml/models/` that registers its name, collections, rule and
-loader (`ml/kinds.py`) and its trainer (`ml/job.py`). Every kind is judged against its rule the same way
-(`ml/judge.py`).
-
-| Kind | Decides | Rule | Trained on |
-| --- | --- | --- | --- |
-| `min_dense_score` | a cosine floor per collection: chunks less similar than it are dropped, so a question the collection cannot answer gets nothing convincing | no floor (`POST /query`), `DEFAULT_MIN_DENSE_SCORE` (chat) | the collection's eval set ([below](#min_dense_score)) |
-| `fusion_weights` | how much the dense list (bge-m3 cosine) and the sparse list (lexical) count when hybrid search fuses them, per collection | plain RRF, both alike | the collection's eval set ([below](#fusion_weights)) |
-| `router` (one model, `"*"`) | which collection a search without one (`"auto"`) reads | every collection the caller may read, merged by dense score | the query log labelled by Haiku; judged on every confirmed eval set ([below](#router)) |
-| `ranker` | the order of a search's results, per collection | the order the search gave (fused, then reranked) | `POST /feedback` joined to the query log, from 100 labels ([below](#ranker)) |
-
-A request's own value always wins over the model and the rule (`min_dense_score` in the request, `-1` = no floor;
-`fusion_weights`, for services with `"eval"`, `[1, 1]` = plain RRF). Every `POST /query` answer says what decided each
-step in `ml` (`{"min_dense_score": "model v2", "fusion_weights": "rule"}`; also `"rule (stale model)"`, `"request"`,
-`"rule (model failed)"`), the floor it applied in `min_dense_score` and the weights in `fusion_weights`; the query log
-stores the same (`decisions`).
-
-#### min_dense_score
-
-The trainer asks every question of the collection's eval set (`app/src/rag_api/eval_sets/<collection>.yaml`)
-through rag-api as service `rag-ml`, with no floor (`min_dense_score: -1`, never an active model's) and the reranker
-off. An answerable question gives the best dense score of its expected documents' chunks; a no-answer question the top
-dense score of everything returned. A floor keeps an answer when its score is at least the floor, and rejects a
-no-answer question when its top score is under it (nothing comes back).
-
-- **Calibration**, no number chosen by the code: the lowest answer score minus the gap between the two lowest, rounded
-  down to 0.01. A floor at the lowest score seen would lose the next answer that scores a little lower; the spacing of
-  the two smallest values estimates how far below the smallest the next one may fall.
-- **Held out**: leave-one-out, each question judged with the floor calibrated on the others. It **beats the rule** when
-  it loses no answer the rule finds (the rule, no floor, loses none) and rejects more no-answer questions than the rule.
-  Strict on purpose: one lost answer keeps the rule.
-- **Needs** a confirmed eval set of at least 40 questions with at least 6 no-answer ones (moks-cms's rule for its set)
-  and two answers found. Collections without one get a `collecting_data` row that says why; today only `cms_content`
-  has one (95 questions, 11 no-answer).
-- **Metrics** (`GET /ml/models`): the floor, held-out and whole-set counts (answers found and lost, no-answer
-  questions rejected, which ones), and `tradeoff`: for each floor between the observed scores, what it would lose and
-  reject on the whole set, to choose `DEFAULT_MIN_DENSE_SCORE` by hand if you prefer.
-
-Once active and fresh, every search on that collection without its own floor drops chunks under it, in `POST /query`
-and chat alike (in chat the model replaces `DEFAULT_MIN_DENSE_SCORE`). The weekly eval's `live` pass runs with it, so
-`rag_eval_recall_at_3` shows its effect. To stop it: `PUT /ml/models/min_dense_score` `{"override": "rule"}`.
-
-#### fusion_weights
-
-Hybrid search fuses two candidate lists, dense (bge-m3 cosine) and sparse (lexical), by reciprocal rank fusion. The
-rule is plain RRF, both lists alike. The model is Qdrant's weighted RRF (`Rrf` weights, still one query): the candidate
-at rank r of a list with weight w scores 1 / (r / w + 1), summed over the lists it is in; weights 1 and 1 are plain
-RRF. A weight above 1 lifts its list and flattens its curve, so both weights matter, not only their ratio.
-
-- **Data**: every answerable question of the collection's eval set, asked once through rag-api as `rag-ml` with plain
-  RRF (`fusion_weights: [1, 1]`), no floor, the reranker off and `include_fusion_lists`: the dense and sparse lists as
-  fused. Fusion is replayed offline for each weight pair; documents are ranked by their best chunk among the top 20
-  fused chunks, as `rag_api.eval` ranks them.
-- **Replay check**: replaying plain RRF must give every chunk the score Qdrant gave it, and the chosen weights, asked
-  of rag-api once more, must give the replayed scores too. Otherwise the job fails and registers nothing: the numbers
-  would describe a fusion that is not the one served.
-- **Search**: dense and sparse weights each from 1/8 to 8 in powers of two (49 pairs, plain RRF one of them). The best
-  pair finds the most questions in the top 3, then has the highest MRR, then lies closest to plain RRF.
-- **Held out**: leave-one-out, each question ranked with the pair chosen on the others. It **beats the rule** when,
-  held out, it finds more questions in the top 3 than plain RRF by more than chance (McNemar's exact test, one-sided,
-  p < 0.05, on the questions only one of the two finds there) and its MRR is not lower. Weights that fit the whole set
-  but not each question held out (half the questions need dense, half sparse) keep the rule.
-- **Needs** a confirmed eval set, as `min_dense_score` (40 questions, 6 no-answer); today only `cms_content`.
-- **Metrics** (`GET /ml/models`): the weights; held-out Recall@1/3/5 and MRR, the McNemar counts and p, which
-  questions it gained and lost, the pairs the held-out folds chose; the same on the whole set (in sample); and `grid`,
-  Recall@3 and MRR of every pair on the whole set.
-
-Once active and fresh, every search on that collection without weights of its own is fused with them, `POST /query`
-and chat alike (`"fusion_weights": [d, s]` in the answer, `"ml": {"fusion_weights": "model v1"}`). If Qdrant refuses
-the weights, the search runs with plain RRF and says `"rule (model failed)"`; rag-api logs `ml_fallback` and counts
-`rag_api_ml_fallbacks_total`. A query without sparse terms has one list and nothing to weigh. To stop it:
-`PUT /ml/models/fusion_weights` `{"override": "rule"}`.
-
-#### router
-
-`POST /query` with `"collection": "auto"` names no collection. The rule searches every collection the caller may read,
-each with its own floor and fusion, and merges the hits by dense score (a fused score only orders one collection's).
-The model is one multinomial logistic regression for every collection (`"*"`) on the query's bge-m3 vector, the one
-the search computes anyway: no LLM call and no second embedding per search. When its likeliest collection reaches the
-threshold it was trained with (and the caller may read it), only that collection is searched, exactly as a search
-naming it; otherwise the rule. Nothing calls `"auto"` yet: it is there for callers that do not know where the answer is.
-
-- **Teacher**: `FAST_LLM_MODEL` (Haiku), asked through rag-api (`POST /eval/route-labels`) which collection answers each
-  distinct query of the query log (`rag_query_log`, POST /query and chat): the queries callers really ask, sent to the
-  same provider that answers chats. Each is labelled once: `rag_ml_labels` keeps the label under the text's sha256,
-  never the text. Queries labelled `none`, or with a collection that has no confirmed eval set, are left out; so are
-  texts equal to an eval question.
-- **Student**: scikit-learn's `LogisticRegression`, C chosen on its default grid by 5-fold stratified cross-validation
-  (no shuffling) on log loss (the probabilities decide the routing), on vectors from `POST /eval/embed`. Stored as
-  numpy arrays; rag-api computes the softmax itself, and the trainer stops if it differs from scikit-learn's.
-- **Held out**: the answerable questions of the confirmed eval sets, never trained on, each asked of every collection
-  (`route: "all"`, the rule) and of the router's likeliest collection only. The threshold comes from leave-one-out:
-  each question judged with the threshold chosen on the others, among 0, the midpoints between their probabilities
-  and "never" (most questions in the top 3, then the highest MRR, then the highest threshold). It beats the rule as
-  every kind does ([fusion_weights](#fusion_weights)): McNemar p < 0.05 on hits at 3, MRR not lower.
-- **Needs** confirmed eval sets for at least two collections ([Eval sets](#eval-sets); today only `cms_content`) and
-  at least 40 teacher-labelled queries for each of them. Until then a `collecting_data` row says what is missing.
-- **Metrics** (`GET /ml/models`): classes, threshold, training queries per collection, how many were labelled this
-  run, the student's C, cross-validated log loss and agreement with the teacher, routing accuracy on the eval
-  questions, held-out Recall@k, MRR, McNemar, the share of questions routed.
-
-A router that fails (a vector of another size, say) is the rule, `"rule (model failed)"`, counted in
-`rag_api_ml_fallbacks_total{kind="router"}`. To stop it: `PUT /ml/models/router` `{"override": "rule"}`.
-
-#### ranker
-
-LightGBM's lambdarank, per collection, reorders the results of a search that names its collection (`POST /query` and
-chat; not `"auto"`), from features each returned chunk already has: its place, fused, dense and rerank scores, the gap
-to the best dense score, its place in its document, how many chunks of its document came back, and the query's length
-(`FEATURES`). It never brings back a chunk the search did not return; equal scores keep the search's order, so a model
-that learned nothing is the rule. Each source then carries `ranker_score`, and the query log keeps each chunk's place
-before the ranker (`position`): the features the next training reads.
-
-- **Data**: `POST /feedback` grades (2 relevant, 1 partly, 0 not) joined to the search they judge in the query log
-  (`request_id`, service, collection; a `request_id` logged twice is ambiguous and left out). A document's grade is its
-  latest judgement; its chunks in the list carry it. Only judged chunks train, with LightGBM's defaults
-  (deterministic).
-- **Held out, in time**: forward chaining by day: each search judged by a model trained only on the days before it,
-  once those days hold 100 labels (no split ratio is chosen). Metric: NDCG@5 over the search's judged documents, in
-  the order of their first chunk (unjudged ones are left out, not counted as irrelevant). It **beats the rule** when
-  its NDCG@5 is higher on more searches than chance explains (sign test, one-sided, p < 0.05, `judge.sign_test`) and
-  its mean is not lower.
-- **Needs** the collection's own confirmed eval set ([Eval sets](#eval-sets)) and at least 100 labels on documents its
-  logged searches returned (the ML plan), and judgements on a later day than the first 100. Until then a
-  `collecting_data` row says how many there are.
-- **Serving**: the trees are stored as numpy arrays and scored in numpy (rag-api's image has no LightGBM), deciding
-  every split as LightGBM does, missing values included; the trainer stops if the scores differ from LightGBM's.
-- **Metrics** (`GET /ml/models`): held-out NDCG@5 and the rule's, the sign test (better, worse, p), searches, labels,
-  days, trees, and each feature's split count.
-
-Nothing sends feedback yet (Open WebUI's thumbs never reach rag-api), so it stays `collecting_data` until a caller does.
-A ranker that fails is the rule, `"rule (model failed)"`, counted in `rag_api_ml_fallbacks_total{kind="ranker"}`. To
-stop it: `PUT /ml/models/ranker` `{"override": "rule"}`.
-
-### Model or rule (`ml/registry.py`)
-
-Per kind and collection, the same decision as moks-cms's `mlDecision`:
-
-| Override | The model is used when… | Otherwise |
-| --- | --- | --- |
-| `auto` (no row) | a version is **active** and **fresh** (trained within 14 days) | rule |
-| `rule` | never | rule |
-| `model` | its newest version with an artifact is fresh, even if it never beat the rule | rule (stale model) |
-
-A collection's own override wins over the kind's `"*"` row. A version whose artifact does not load (checksum, format,
-the kind's own checks) is never used: the rule, labelled `rule (model failed to load)`. Without a database every
-decision is the rule.
-
-rag-api reads the registry at start-up and then every `ML_REFRESH_SECONDS` (30 s): a cheap query notices new versions,
-activations and overrides, and only then are the rows read and the usable versions (active, and the newest one for
-`model` overrides) loaded, never during a search. An override set through the API applies at once.
-
-### Training (CronJob `rag-ml`)
-
-`python -m rag_api.ml` in the **rag-ml image** (Dockerfile target `ml`: rag-api's image plus scikit-learn and LightGBM,
-with LightGBM's OpenMP runtime `libgomp1`; tag `<sha>-ml` in the `moks-rag-api` package). It runs every Sunday at
-06:17 UTC, an hour after rag-eval, and applies pending migrations first. Each trainer trains per collection, evaluates
-the model and its rule on held-out data, and stores the version with `train.register()`, which applies the rule in one
-place:
-
-| Status (`rag_ml_models.status`) | Meaning |
-| --- | --- |
-| `activated` | beat the rule, has an artifact and the collection has an eval set: searches use it |
-| `rule_kept` | did not beat the rule |
-| `fallback_to_rule` | did not activate while a previous version was active: that one is switched off at once |
-| `collecting_data` | too little data to train (the version's `notes` say how much) |
-| `no_eval_set` | beat the rule, but the collection has no eval set of its own |
-
-A trainer that fails does not stop the others; the job then exits 1. Needs `DATABASE_URL` (exits 2 without) and, for
-trainers that ask rag-api, the token of service `rag-ml` (`scripts/issue-service-token.sh rag-ml`). Run it now:
-Argo CD → `moks-rag-ml` → CronJob `rag-ml` → ⋮ → Create Job, or
-`kubectl -n rag create job --from=cronjob/rag-ml rag-ml-$(date +%s)`.
-
-### Reading and overriding
-
-With the rag-admin token, or a service whose access rule has `"ml": true`:
-
-```bash
-kubectl -n rag port-forward svc/rag-api 8000:8000 &
-curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8000/ml/models | python3 -m json.tool
-curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"override": "rule", "collection": "*"}' http://127.0.0.1:8000/ml/models/<kind>
-```
-
-`GET` lists every kind and collection: the decision (`mode`, `label`, `version`, `reason`), the override and who set
-it, the newest version and the last eight with their metrics and the rule's. Kinds found in the database that this
-rag-api does not know are listed as `unknown_kinds`, never used. Everything ML at once: suspend CronJob `rag-ml`; after
-14 days every model is stale and every search uses its rule.
+Four model kinds can each take over one step of a search from its rule: the cosine floor (`min_dense_score`), the
+fusion weights (`fusion_weights`), the collection of an `"auto"` search (`router`) and the order of the results
+(`ranker`). Each is used only while it beats its rule on held-out data, never trains inside rag-api, and gives way to its
+rule whenever anything goes wrong, saying so in `ml`. Rules, eval sets, the data, training, `POST /ml/run`, overrides,
+metrics, alerts and what to do when one fires: **[docs/ML.md](docs/ML.md)**.
 
 ## Upgrading to 0.2.0
 

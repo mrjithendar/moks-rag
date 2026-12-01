@@ -1,5 +1,5 @@
 """Model kind fusion_weights: how much the dense list (bge-m3 cosine) and the sparse list (lexical)
-count when hybrid search fuses them, per collection (README "ML models").
+count when hybrid search fuses them, per collection (docs/ML.md "Models").
 
 Rule: plain RRF, both lists alike (Qdrant's Fusion.RRF, as rag-api always searched). A request's own
 fusion_weights (services with "eval") wins over both.

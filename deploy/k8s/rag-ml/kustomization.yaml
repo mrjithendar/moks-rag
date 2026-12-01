@@ -1,4 +1,5 @@
-# Argo CD Application moks-rag-ml (deploy/argocd/rag-ml-app.yaml): the training job.
+# Argo CD Application moks-rag-ml (deploy/argocd/rag-ml-app.yaml): the training jobs, weekly (rag-ml) and asked for
+# with POST /ml/run (rag-ml-requests, every minute).
 # It runs the rag-ml image (the rag-api image's target ml); its tag comes from ../rag-api-image, which CI bumps.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
@@ -7,6 +8,7 @@ namespace: rag
 
 resources:
   - rag-ml.yaml
+  - rag-ml-requests.yaml
 
 components:
   - ../rag-api-image

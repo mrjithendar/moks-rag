@@ -250,7 +250,7 @@ class Settings(BaseSettings):
         default=None, ge=1, description="Empty = ONNX Runtime default"
     )
 
-    # --- Database: what the ML layer records (db.py, README "ML data") ---
+    # --- Database: what the ML layer records (db.py, docs/ML.md "Data") ---
     database_url: str = Field(
         default="",
         description=(
@@ -292,7 +292,7 @@ class Settings(BaseSettings):
                 raise ValueError(f"EVAL_RECALL_FLOORS: {collection} floor must be within 0..1")
         return value
 
-    # --- Models (rag_api/ml, README "ML models") ---
+    # --- Models (rag_api/ml, docs/ML.md "Models") ---
     ml_refresh_seconds: float = Field(
         default=30.0,
         gt=0,
