@@ -82,6 +82,18 @@ def _like_uvicorn(app: Any) -> Any:
 _PROBE_LOGGERS = ("uvicorn.access", "httpx", "rag_api.access")
 
 
+@pytest.fixture()
+def probe_caplog(caplog: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """caplog that sees the loggers the probe tests read, whatever ran before: a uvicorn server
+    started in this process (tests/e2e, log_level="warning") leaves uvicorn.access at WARNING and
+    not propagating to caplog's handler.
+    """
+    for name in _PROBE_LOGGERS:
+        caplog.set_level(logging.INFO, logger=name)
+        monkeypatch.setattr(logging.getLogger(name), "propagate", True)
+    return caplog
+
+
 def _probe_log(
     settings: Any, fakes: dict[str, Any], caplog: Any, healthcheck: Any
 ) -> list[logging.LogRecord]:
@@ -93,7 +105,6 @@ def _probe_log(
         return await healthcheck()
 
     fakes["qdrant"].healthcheck = check
-    caplog.set_level(logging.INFO)
     with TestClient(_like_uvicorn(build_client(settings, fakes).app)) as client:
         client.get("/health")
         client.get("/ready")
@@ -106,8 +117,9 @@ def _probe_count(route: str, status: str) -> float:
 
 
 def test_answered_probes_stay_out_of_the_log(
-    settings: Any, fakes: dict[str, Any], caplog: Any
+    settings: Any, fakes: dict[str, Any], probe_caplog: Any
 ) -> None:
+    caplog = probe_caplog
     before = _probe_count("/ready", "200")
     records = _probe_log(settings, fakes, caplog, fakes["qdrant"].healthcheck)
     assert records == []
@@ -122,11 +134,11 @@ def test_answered_probes_stay_out_of_the_log(
     ]
 
 
-def test_failed_probe_is_logged(settings: Any, fakes: dict[str, Any], caplog: Any) -> None:
+def test_failed_probe_is_logged(settings: Any, fakes: dict[str, Any], probe_caplog: Any) -> None:
     async def broken() -> bool:
         raise RuntimeError("connection refused")
 
-    records = _probe_log(settings, fakes, caplog, broken)
+    records = _probe_log(settings, fakes, probe_caplog, broken)
     events = [json.loads(r.message) for r in records if r.name == "rag_api.access"]
     assert [e["event"] for e in events] == ["readiness_failed", "http_request"]
     assert events[1]["path"] == "/ready" and events[1]["status_code"] == 503
