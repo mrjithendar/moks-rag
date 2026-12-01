@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -40,6 +41,9 @@ from rag_api.errors import (
 )
 from rag_api.indexer import Indexer, IngestDoc, NoIndexableText, record_ingest
 from rag_api.llm import DONE, LiteLLMClient, LLMStream
+from rag_api.ml import models as _model_kinds  # noqa: F401 - registers the model kinds
+from rag_api.ml.kinds import GLOBAL, KINDS
+from rag_api.ml.registry import MlStore, ModelRegistry
 from rag_api.models import (
     ChatCompletionChoice,
     ChatCompletionMessageOut,
@@ -56,6 +60,8 @@ from rag_api.models import (
     IngestResponse,
     ListDocumentsRequest,
     ListDocumentsResponse,
+    MlModelsResponse,
+    MlOverrideRequest,
     ModelCard,
     ModelListResponse,
     QueryRequest,
@@ -151,6 +157,7 @@ def create_app(
     reranker: Any = None,
     github_client: httpx.Client | None = None,
     records: Any = None,
+    model_registry: Any = None,
 ) -> FastAPI:
     """Build and wire the FastAPI application (supports dependency injection for tests)."""
     cfg = settings or get_settings()
@@ -178,6 +185,19 @@ def create_app(
         if records is None and cfg.database_url:
             application.state.records = Records(cfg)
             await application.state.records.start()
+        # The models (ml/registry.py): read from the database, reloaded when they change.
+        if model_registry is not None:
+            application.state.models = model_registry
+        else:
+            store = application.state.records
+            application.state.models = ModelRegistry(
+                MlStore(store.pool) if store is not None and hasattr(store, "pool") else None
+            )
+        store = application.state.records
+        migrated = (lambda: bool(store.migrated)) if hasattr(store, "migrated") else None
+        refresher = asyncio.create_task(
+            application.state.models.run(cfg.ml_refresh_seconds, ready=migrated)
+        )
         if cfg.metrics_port:
             metrics.start_metrics_server(cfg.metrics_port)
         collector = EvalMetricsCollector(cfg) if cfg.database_url and cfg.metrics_port else None
@@ -198,6 +218,7 @@ def create_app(
             else:
                 yield
 
+        refresher.cancel()
         if records is None and application.state.records is not None:
             await application.state.records.close()
         await http_client.aclose()
@@ -1081,6 +1102,58 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
         log_event("collection_promoted", request_id=principal.request_id, collection=logical)
         return {"collection": logical, "serving": state.serving, "mode": state.mode}
+
+    # --- Models (ml/, README "ML models") ---
+
+    @app.get("/ml/models", response_model=MlModelsResponse, tags=["ml"])
+    async def ml_models(request: Request, principal: Principal = AuthDep) -> MlModelsResponse:
+        principal.require_ml()
+        return MlModelsResponse(**request.app.state.models.overview())
+
+    @app.put("/ml/models/{kind}", response_model=MlModelsResponse, tags=["ml"])
+    async def ml_override(
+        kind: str, payload: MlOverrideRequest, request: Request, principal: Principal = AuthDep
+    ) -> MlModelsResponse:
+        """Set what a model kind uses, live: auto (the activation rule), rule, or model."""
+        principal.require_ml()
+        spec = KINDS.get(kind)
+        if spec is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"unknown model kind {kind!r} (known: {sorted(KINDS)})",
+            )
+        if payload.collection != GLOBAL and payload.collection not in spec.collections:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"{kind} is trained for {list(spec.collections)}: not {payload.collection}",
+            )
+        registry: ModelRegistry = request.app.state.models
+        if request.app.state.records is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Overrides are stored in the database, and rag-api has none (DATABASE_URL)",
+            )
+        before, _ = registry.override(kind, payload.collection)
+        try:
+            await registry.set_override(
+                kind, payload.collection, payload.override, principal.service_name
+            )
+        except Exception as exc:
+            raise UpstreamError(
+                "postgres",
+                f"could not store the override ({type(exc).__name__})",
+                kind="unavailable",
+            ) from exc
+        log_event(
+            "ml_override_set",
+            request_id=principal.request_id,
+            service=principal.service_name,
+            kind=kind,
+            collection=payload.collection,
+            before=before,
+            after=payload.override,
+        )
+        return MlModelsResponse(**registry.overview())
 
     # --- Admin: the reranker (rerank.py, README "Retrieval evaluation") ---
 

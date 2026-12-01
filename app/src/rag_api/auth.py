@@ -69,6 +69,7 @@ class Principal:
     playground: bool = False
     repos: tuple[str, ...] = ()  # playground repository globs; empty = every connected repository
     evaluate: bool = False  # AccessRule.eval: per-request retrieval switches, GET /admin/reranker
+    ml: bool = False  # AccessRule.ml: GET /ml/models, PUT /ml/models/{kind}
 
     @property
     def can_playground(self) -> bool:
@@ -77,6 +78,13 @@ class Principal:
     @property
     def can_evaluate(self) -> bool:
         return self.evaluate or self.admin
+
+    def require_ml(self) -> None:
+        if not (self.ml or self.admin):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Service '{self.service}' may not use /ml: its access rule has no \"ml\"",
+            )
 
     def require_evaluate(self, what: str) -> None:
         if not self.can_evaluate:
@@ -212,6 +220,7 @@ class TokenRegistry:
             playground=rule.playground,
             repos=tuple(rule.repos),
             evaluate=rule.eval,
+            ml=rule.ml,
         )
 
 

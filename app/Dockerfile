@@ -30,7 +30,22 @@ RUN mkdir -p /models/ms-marco-MiniLM-L6-v2 \
  && echo "${RERANKER_SHA256}  /models/ms-marco-MiniLM-L6-v2/model.onnx" | sha256sum -c - \
  && echo "${RERANKER_TOKENIZER_SHA256}  /models/ms-marco-MiniLM-L6-v2/tokenizer.json" | sha256sum -c -
 
-FROM python:3.12-slim AS runtime
+# The rag-ml image's extra wheels (scikit-learn, LightGBM; requirements-ml.txt), constrained to rag-api's own pins
+# (numpy). A stage of its own: only the ml target below builds it, so rag-api's build never waits for it. pip refuses
+# extras in a constraints file (uvicorn[standard], psycopg[binary]), so they are stripped from the copy it reads.
+FROM python:3.12-slim AS ml-builder
+
+ENV PIP_NO_CACHE_DIR=1
+
+WORKDIR /build
+
+COPY requirements.txt requirements-ml.txt ./
+RUN pip install --upgrade pip && \
+    sed 's/\[[^]]*\]//' requirements.txt > constraints.txt && \
+    pip wheel --wheel-dir /ml-wheels -r requirements-ml.txt -c constraints.txt
+
+# What both images share: rag-api's dependencies, the reranker model, the code.
+FROM python:3.12-slim AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -52,6 +67,26 @@ COPY --chown=rag:rag pyproject.toml ./
 COPY --chown=rag:rag src ./src
 
 USER rag
+
+# The rag-ml image (CronJob rag-ml: python -m rag_api.ml, README "ML models"): rag-api's image plus scikit-learn and
+# LightGBM, which train the models. rag-api's own image never has them: it only loads the trained numpy arrays.
+# LightGBM needs the OpenMP runtime (libgomp1), which python:3.12-slim lacks. CI builds it as <sha>-ml.
+FROM base AS ml
+
+USER root
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends libgomp1 && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=ml-builder /ml-wheels /ml-wheels
+COPY requirements-ml.txt /tmp/requirements-ml.txt
+RUN pip install --no-cache-dir --no-index --find-links=/ml-wheels -r /tmp/requirements-ml.txt && \
+    rm -rf /ml-wheels /tmp/requirements-ml.txt
+USER rag
+
+CMD ["python", "-m", "rag_api.ml"]
+
+# rag-api (the default target: the last stage).
+FROM base AS runtime
 
 EXPOSE 8000 9464
 

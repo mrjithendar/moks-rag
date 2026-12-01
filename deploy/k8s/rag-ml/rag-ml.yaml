@@ -1,0 +1,89 @@
+# The training job (README "ML models"): `python -m rag_api.ml` in the rag-ml image (rag-api's image plus scikit-learn
+# and LightGBM). Each model kind's trainer trains per collection, evaluates the model and its rule on held-out data,
+# and stores the version in database rag (rag_ml_models); the activation rule decides what is active. rag-api loads
+# the versions it may use within ML_REFRESH_SECONDS, without a restart. Nothing is trained inside rag-api.
+#
+# Weekly, Sunday 06:17 UTC: an hour after rag-eval, so a trainer that reads the week's eval runs finds them (change
+# `schedule` as you like). Until the first model kind ships, a run only applies migrations and says "nothing to train".
+# Run it now:
+#   Argo CD UI: Application moks-rag-ml > CronJob rag-ml > ... > Create Job, then the job's pod > Logs
+#   or: kubectl -n rag create job --from=cronjob/rag-ml rag-ml-$(date +%s)
+# One kind only: add "--kind", "<kind>" to `args` of a Job created by hand.
+#
+# DATABASE_URL: Secret postgres-rag-credentials (k8s-deployments postgres_databases.rag); without it the job exits 2.
+# RAG_ML_TOKEN: scripts/issue-service-token.sh rag-ml (Secret rag/rag-ml-rag), for trainers that ask rag-api
+# (embedding or running the eval questions). Service rag-ml reads every collection; its searches are never logged.
+# No resources set (like repo-index; Gatekeeper only warns): add them once the trainers' needs are measured.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rag-ml
+  namespace: rag
+  labels:
+    app: rag-ml
+    app.kubernetes.io/part-of: rag
+automountServiceAccountToken: false
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: rag-ml
+  namespace: rag
+  labels:
+    app: rag-ml
+    app.kubernetes.io/part-of: rag
+spec:
+  schedule: "17 6 * * 0"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app: rag-ml
+            app.kubernetes.io/part-of: rag
+        spec:
+          serviceAccountName: rag-ml
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: rag-ml
+              # The rag-ml image: ../rag-api-image maps this placeholder to ghcr.io/mrjithendar/moks-rag-api:<sha>-ml.
+              image: moks-rag-ml
+              imagePullPolicy: IfNotPresent
+              command: ["python", "-m", "rag_api.ml"]
+              env:
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgres-rag-credentials
+                      key: uri
+                      optional: true
+                - name: RAG_URL
+                  value: "http://rag-api.rag.svc.cluster.local:8000"
+                - name: RAG_ML_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: rag-ml-rag
+                      key: RAG_ML_TOKEN
+                      optional: true
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {}

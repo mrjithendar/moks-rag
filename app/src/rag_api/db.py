@@ -112,6 +112,11 @@ class Records:
         if self._settings.query_log_retention_days is not None:
             self._loops.append(asyncio.create_task(self._retention_loop()))
 
+    @property
+    def pool(self) -> Any:
+        """The connection pool (the model registry reads through it)."""
+        return self._pool
+
     async def close(self) -> None:
         for task in self._loops:
             task.cancel()

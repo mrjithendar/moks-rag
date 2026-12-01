@@ -21,6 +21,10 @@ automountServiceAccountToken: false
 #   open-webui      reads every collection (the four virtual models)
 #   rag-eval        the evaluation job (CronJob rag-eval, deploy/k8s/rag-eval): reads every collection; "eval" lets it
 #                   force the reranker on or off per search and read GET /admin/reranker (README "Retrieval evaluation")
+#   rag-ml          the training job (CronJob rag-ml, deploy/k8s/rag-ml): reads every collection to embed or run eval
+#                   questions ("eval": the same per-search switches); it writes models to the database, not here
+#   "ml": true      reads the model registry and sets overrides (GET /ml/models, PUT /ml/models/{kind}; README
+#                   "ML models"); admin implies it. Give it to moks-cms when its ML card arrives.
 #   rag-admin       index versions (/admin/*); issue its token only when needed
 apiVersion: v1
 kind: ConfigMap
@@ -40,6 +44,7 @@ data:
       "rag-playground": {"read": ["github_repos"], "write": ["github_repos"], "playground": true},
       "open-webui": {"read": ["*"]},
       "rag-eval": {"read": ["*"], "eval": true},
+      "rag-ml": {"read": ["*"], "eval": true},
       "rag-admin": {"read": ["*"], "write": ["*"], "admin": true}
     }
 ---
@@ -157,9 +162,9 @@ spec:
             # the router and ranker learn from. Open WebUI chats are searches too. "false" stops it.
             - name: QUERY_LOG_ENABLED
               value: "true"
-            # Never logged: the eval job (its questions must not become training data).
+            # Never logged: the eval and training jobs (their questions must not become training data).
             - name: QUERY_LOG_EXCLUDE_SERVICES
-              value: '["rag-eval"]'
+              value: '["rag-eval", "rag-ml"]'
             # Days kept (query log and feedback); empty = kept. The owner sets the number.
             - name: QUERY_LOG_RETENTION_DAYS
               value: ""

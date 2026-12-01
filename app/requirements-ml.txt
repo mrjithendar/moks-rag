@@ -1,0 +1,4 @@
+# The rag-ml image's extra (app/Dockerfile target ml; pyproject.toml [project.optional-dependencies] ml): what the
+# trainers use. Never in rag-api's image.
+scikit-learn>=1.9.1,<2.0.0
+lightgbm>=4.7.0,<5.0.0
