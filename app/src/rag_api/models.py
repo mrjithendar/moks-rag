@@ -163,6 +163,16 @@ class QueryResponse(BaseModel):
         default=None,
         description="This search's id (also the X-Request-ID header): POST /feedback refers to it",
     )
+    min_dense_score: float | None = Field(
+        default=None, description="The cosine floor this search applied (None = no floor)"
+    )
+    ml: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            'What decided each model-backed step: "model v3", "rule", "rule (stale model)", ... or '
+            '"request" (the request\'s own value); README "ML models"'
+        ),
+    )
 
 
 class FeedbackRequest(BaseModel):

@@ -5,3 +5,5 @@ Importing this package registers every kind (kinds.register_kind) and its traine
 scikit-learn and LightGBM only inside its trainer (they are in the rag-ml image, not rag-api's) and
 keep its `load` to numpy.
 """
+
+from rag_api.ml.models import min_dense_score  # noqa: F401, E402

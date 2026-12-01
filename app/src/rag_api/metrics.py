@@ -93,6 +93,12 @@ DB_WRITES = Counter(
     "Rows written to rag-api's database by table and outcome (ok, error); never fails a search",
     ["table", "outcome"],
 )
+ML_DECISIONS = Counter(
+    "rag_api_ml_decisions_total",
+    "Searches that consulted a model kind, by what they used: model, rule, or request (the "
+    "caller's own value)",
+    ["kind", "collection", "mode"],
+)
 COLLECTION_INFO = Gauge(
     "rag_api_collection_info",
     "1 for the physical collection each logical collection is served from",

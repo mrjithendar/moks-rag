@@ -229,7 +229,7 @@ async def test_unknown_kinds_are_listed_not_used(demo_kind: kinds.Kind) -> None:
     await registry.refresh()
     view = registry.overview()
     assert view["unknown_kinds"] == ["retired"]
-    assert {(m["kind"], m["collection"]) for m in view["models"]} == {
+    assert {(m["kind"], m["collection"]) for m in view["models"] if m["kind"] == "demo"} == {
         ("demo", "cms_content"),
         ("demo", "seo_intel"),
     }
@@ -292,12 +292,13 @@ def test_ml_endpoints(fakes: dict[str, Any], demo_kind: kinds.Kind) -> None:
         ml = auth(ML_TOKEN, "moks-cms-ml")
         view = client.get("/ml/models", headers=ml)
         assert view.status_code == 200, view.text
-        assert {m["collection"] for m in view.json()["models"]} == {"cms_content", "seo_intel"}
+        demo = [m for m in view.json()["models"] if m["kind"] == "demo"]
+        assert {m["collection"] for m in demo} == {"cms_content", "seo_intel"}
         assert client.get("/ml/models", headers=svc("rag-admin")).status_code == 200
 
         put = client.put("/ml/models/demo", headers=ml, json={"override": "rule"})
         assert put.status_code == 200, put.text
-        rows = {m["collection"]: m for m in put.json()["models"]}
+        rows = {m["collection"]: m for m in put.json()["models"] if m["kind"] == "demo"}
         assert rows["cms_content"]["decision"]["reason"] == "forced to the rule"
         assert rows["cms_content"]["override_by"] == "moks-cms-ml"
         one = {"override": "model", "collection": "seo_intel"}

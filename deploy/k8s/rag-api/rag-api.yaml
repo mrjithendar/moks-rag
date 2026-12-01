@@ -134,7 +134,9 @@ spec:
               value: ""
             - name: MAX_HISTORY_MESSAGES # earlier chat messages forwarded to the model
               value: ""
-            - name: DEFAULT_MIN_DENSE_SCORE # cosine floor for chat retrieval (requests can send their own)
+            # Cosine floor for chat retrieval (requests can send their own). An active min_dense_score model
+            # (README "ML models") replaces it; PUT /ml/models/min_dense_score {"override": "rule"} restores it.
+            - name: DEFAULT_MIN_DENSE_SCORE
               value: ""
             # --- Reranker (baked into the image, off). Switch it on only after CronJob rag-eval's verdict passes
             # (README "Retrieval evaluation"). Empty values: the owner sets the numbers. With RERANKER_THREADS empty,
