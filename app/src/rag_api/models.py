@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
 from rag_api.config import CollectionName
+
+# One RRF weight (Qdrant's Rrf weights): positive and finite.
+FusionWeight = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 
 
 class IngestJSONRequest(BaseModel):
@@ -117,6 +120,19 @@ class QueryRequest(BaseModel):
             '(needs "eval")'
         ),
     )
+    fusion_weights: tuple[FusionWeight, FusionWeight] | None = Field(
+        default=None,
+        description=(
+            "Weighted RRF for this search, [dense, sparse] (Qdrant's Rrf weights; [1, 1] is plain "
+            'RRF), instead of the fusion_weights model or its rule (needs "eval")'
+        ),
+    )
+    include_fusion_lists: bool = Field(
+        default=False,
+        description=(
+            'Also return the dense and sparse candidate lists that were fused (needs "eval")'
+        ),
+    )
 
 
 class RetrievedChunk(BaseModel):
@@ -135,6 +151,14 @@ class RetrievedChunk(BaseModel):
     )
     text: str
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class FusionCandidate(BaseModel):
+    """One candidate of a prefetch list, before rank fusion."""
+
+    id: str
+    doc_id: str
+    score: float = Field(description="Cosine (dense) or sparse dot product")
 
 
 class QueryResponse(BaseModel):
@@ -165,6 +189,16 @@ class QueryResponse(BaseModel):
     )
     min_dense_score: float | None = Field(
         default=None, description="The cosine floor this search applied (None = no floor)"
+    )
+    fusion_weights: list[float] | None = Field(
+        default=None,
+        description="The [dense, sparse] weights of this search's rank fusion (None = plain RRF)",
+    )
+    fusion_lists: dict[str, list[FusionCandidate]] | None = Field(
+        default=None,
+        description=(
+            "include_fusion_lists: what the dense and sparse prefetches returned, best first"
+        ),
     )
     ml: dict[str, str] = Field(
         default_factory=dict,

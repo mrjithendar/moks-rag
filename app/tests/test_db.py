@@ -527,3 +527,61 @@ async def test_min_dense_score_trainer_on_the_bundled_set(pg_url: str) -> None:
     held_out = metrics_row[0]["held_out"]
     assert held_out["no_answer"] == 11 and held_out["no_answer_rejected"] == 11
     assert metrics_row[1]["held_out"]["no_answer_rejected"] == 0  # no floor rejects nothing
+
+
+async def test_fusion_weights_trainer_on_the_bundled_set(pg_url: str) -> None:
+    """The real cms_content set through a fake rag-api in which every expected document is second in
+    the sparse list only, behind three distractors at the top of both (plain RRF ranks it 4th):
+    weighing dense down finds them all, held out; the version activates."""
+    import httpx
+    from qdrant_client.http import models as qm
+    from qdrant_client.hybrid.fusion import reciprocal_rank_fusion
+
+    from rag_api.eval import load_questions, resolve_questions
+    from rag_api.ml import job
+    from rag_api.ml.models import fusion_weights as fw
+
+    questions, _ = load_questions(resolve_questions("cms_content"), None)
+    expected = {q.question: q.expected for q in questions}
+    answerable = sum(1 for q in questions if q.expected)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        docs = {"a": "blog:x1", "b": "blog:x2", "c": "blog:x3"}
+        dense, sparse = ["a", "b", "c"], ["a", "b", "c"]
+        if expected.get(body["query"]):
+            docs["e"] = expected[body["query"]][0]
+            sparse = ["a", "e", "b", "c"]
+        weights = body["fusion_weights"]
+        weighted = weights != [1.0, 1.0]
+        fused = reciprocal_rank_fusion(
+            [[qm.ScoredPoint(id=c, version=0, score=0) for c in ids] for ids in (dense, sparse)],
+            limit=body["top_k"],
+            weights=weights if weighted else None,
+        )
+        lists = {
+            name: [{"id": c, "doc_id": docs[c], "score": 0.5} for c in ids]
+            for name, ids in (("dense", dense), ("sparse", sparse))
+        }
+        sources = [{"id": p.id, "doc_id": docs[p.id], "score": round(p.score, 6)} for p in fused]
+        reply = {"sources": sources, "fusion_lists": lists}
+        return httpx.Response(200, json={**reply, "fusion_weights": weights if weighted else None})
+
+    rag = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://rag")
+    async with await psycopg.AsyncConnection.connect(pg_url, autocommit=True) as conn:
+        await db.migrate(conn)
+        results = await fw.train(job.JobContext(conn, make_settings(), rag))
+    by = {r["collection"]: r for r in results}
+    assert by["cms_content"]["status"] == "activated"
+    assert {by[c]["status"] for c in ("sre_knowledge", "seo_intel", "github_repos")} == {
+        "collecting_data"
+    }
+    ((metrics, rule, n, sha),) = rows(
+        pg_url,
+        "select metrics, rule_metrics, n_samples, eval_set_sha256 from rag_ml_models "
+        "where kind = 'fusion_weights' and collection = 'cms_content'",
+    )
+    assert n == answerable and len(sha) == 64
+    assert metrics["weights"] == {"dense": 0.125, "sparse": 1.0}
+    assert metrics["held_out"]["recall@3"] == 1.0 and rule["held_out"]["recall@3"] == 0.0
+    assert metrics["held_out"]["mcnemar"]["model_only"] == answerable

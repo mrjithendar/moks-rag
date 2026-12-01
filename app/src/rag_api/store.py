@@ -93,6 +93,20 @@ class StoredVersion:
 
 
 @dataclass
+class Hybrid:
+    """One hybrid search: its chunks and how they were fused."""
+
+    chunks: list[RetrievedChunk]
+    weights: tuple[float, float] | None = None  # the (dense, sparse) RRF weights; None = plain RRF
+    fallback: str | None = None  # why the weights asked for were not used: Qdrant refused them
+    lists: dict[str, list[dict[str, Any]]] | None = None  # with_lists: the candidates fused
+
+
+# Weighted RRF with these weights is plain RRF: the rule's own query (Fusion.RRF) is sent instead.
+PLAIN_WEIGHTS = (1.0, 1.0)
+
+
+@dataclass
 class StoredDocument:
     doc_id: str
     ingest_ts: int
@@ -111,7 +125,8 @@ def new_version_ts() -> int:
 
 
 class QdrantStore:
-    """Manages isolated Qdrant collections with named dense + sparse vectors and RRF fusion."""
+    """Manages isolated Qdrant collections with named dense + sparse vectors and RRF fusion, plain
+    or weighted."""
 
     def __init__(self, settings: Settings, client: AsyncQdrantClient | None = None) -> None:
         from qdrant_client import AsyncQdrantClient
@@ -652,12 +667,22 @@ class QdrantStore:
         top_k: int = 6,
         filters: dict[str, str | int | float | bool] | None = None,
         min_dense_score: float | None = None,
-    ) -> list[RetrievedChunk]:
-        """Dense + sparse prefetch fused by RRF. Each chunk also carries its dense cosine
-        (`dense_score`); with min_dense_score, chunks less similar than that are dropped (the fused
-        score is rank-based and cannot be compared with a fixed number).
+        fusion_weights: tuple[float, float] | None = None,
+        with_lists: bool = False,
+    ) -> Hybrid:
+        """Dense + sparse prefetch fused by RRF: plain (Qdrant's Fusion.RRF, the rule) or weighted
+        (`fusion_weights` = dense, sparse: Qdrant's Rrf weights, the fusion_weights model). Each
+        chunk also carries its dense cosine (`dense_score`); with min_dense_score, chunks less
+        similar than that are dropped (the fused score is rank-based and cannot be compared with a
+        fixed number).
+
+        Weights Qdrant refuses fall back to plain RRF, and `Hybrid.fallback` says why: a model never
+        fails a search. With one list (a query without sparse terms) there is nothing to weigh.
+        with_lists also returns the two candidate lists, as fused (the fusion_weights trainer's
+        input, rag_api/ml/models/fusion_weights.py).
         """
         from qdrant_client import models
+        from qdrant_client.http.exceptions import UnexpectedResponse
 
         physical = (await self._state(collection)).serving
         if filters:
@@ -686,15 +711,34 @@ class QdrantStore:
                 )
             )
 
-        with metrics.stage("search"):
-            result = await self._client.query_points(
+        async def fused(query: Any) -> Any:
+            return await self._client.query_points(
                 collection_name=physical,
                 prefetch=prefetches,
-                query=models.FusionQuery(fusion=models.Fusion.RRF),
+                query=query,
                 limit=top_k,
                 with_payload=models.PayloadSelectorExclude(exclude=list(HIDDEN_KEYS)),
                 query_filter=query_filter,
             )
+
+        plain = models.FusionQuery(fusion=models.Fusion.RRF)
+        weights: tuple[float, float] | None = None
+        if fusion_weights is not None and len(prefetches) == 2:
+            asked = (float(fusion_weights[0]), float(fusion_weights[1]))
+            weights = None if asked == PLAIN_WEIGHTS else asked
+        fallback: str | None = None
+        with metrics.stage("search"):
+            if weights is None:
+                result = await fused(plain)
+            else:
+                try:
+                    result = await fused(models.RrfQuery(rrf=models.Rrf(weights=list(weights))))
+                except (UnexpectedResponse, ValueError) as exc:
+                    # Qdrant answered but refused the weights: plain RRF, and say why. A Qdrant that
+                    # cannot be reached fails the plain query too, as it would without a model.
+                    fallback = f"Qdrant refused weighted RRF {list(weights)}: {exc}"[:300]
+                    weights = None
+                    result = await fused(plain)
             ids = [p.id for p in result.points]
             dense_scores: dict[Any, float] = {}
             if ids:
@@ -727,4 +771,38 @@ class QdrantStore:
                     metadata=payload,
                 )
             )
-        return chunks
+        lists = await self._candidate_lists(physical, prefetches) if with_lists else None
+        return Hybrid(chunks=chunks, weights=weights, fallback=fallback, lists=lists)
+
+    async def _candidate_lists(
+        self, physical: str, prefetches: list[Any]
+    ) -> dict[str, list[dict[str, Any]]]:
+        """What each prefetch of a hybrid search returns, best first: the lists RRF fuses (the same
+        queries, filters and limits, asked again in one batch)."""
+        from qdrant_client import models
+
+        responses = await self._client.query_batch_points(
+            collection_name=physical,
+            requests=[
+                models.QueryRequest(
+                    query=p.query,
+                    using=p.using,
+                    filter=p.filter,
+                    limit=p.limit,
+                    score_threshold=p.score_threshold,
+                    with_payload=models.PayloadSelectorInclude(include=["doc_id"]),
+                )
+                for p in prefetches
+            ],
+        )
+        lists: dict[str, list[dict[str, Any]]] = {"dense": [], "sparse": []}
+        for prefetch, response in zip(prefetches, responses, strict=True):
+            lists[str(prefetch.using)] = [
+                {
+                    "id": str(point.id),
+                    "doc_id": str((point.payload or {}).get("doc_id", "")),
+                    "score": round(float(point.score), 6),
+                }
+                for point in response.points
+            ]
+        return lists

@@ -99,6 +99,11 @@ ML_DECISIONS = Counter(
     "caller's own value)",
     ["kind", "collection", "mode"],
 )
+ML_FALLBACKS = Counter(
+    "rag_api_ml_fallbacks_total",
+    "Searches where the model's (or the request's) value failed and the rule was used instead",
+    ["kind", "collection"],
+)
 COLLECTION_INFO = Gauge(
     "rag_api_collection_info",
     "1 for the physical collection each logical collection is served from",

@@ -187,9 +187,11 @@ async def test_hybrid_search_reports_dense_scores(store: QdrantStore) -> None:
     query = "KEDA Prometheus scaling"
     from rag_api.sparse import encode_sparse_bm25
 
-    hits = await store.hybrid_search(
+    found = await store.hybrid_search(
         "cms_content", bag_vector(query), encode_sparse_bm25(query), top_k=5
     )
+    hits = found.chunks
+    assert found.weights is None and found.fallback is None and found.lists is None
     assert hits[0].doc_id == "k"
     assert all(h.dense_score is not None for h in hits)
     assert hits[0].dense_score > hits[-1].dense_score
@@ -197,7 +199,7 @@ async def test_hybrid_search_reports_dense_scores(store: QdrantStore) -> None:
     kept = await store.hybrid_search(
         "cms_content", bag_vector(query), encode_sparse_bm25(query), top_k=5, min_dense_score=floor
     )
-    assert [h.doc_id for h in kept] == ["k"]
+    assert [h.doc_id for h in kept.chunks] == ["k"]
 
 
 async def test_version_bump_dual_writes_then_rebuild_and_promote(qdrant: AsyncQdrantClient) -> None:
