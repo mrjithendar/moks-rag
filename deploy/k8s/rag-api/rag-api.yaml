@@ -292,6 +292,12 @@ spec:
 # Prometheus finds rag-api pods through this headless Service (DNS A records, no Kubernetes API access needed;
 # job "rag-api" in k8s-deployments observability/prometheus/values.yaml). Declaring :9464 here is what makes
 # Prometheus's sidecar send mTLS to it (namespace rag is STRICT). Not routed by the edge: only /rag -> :8000 is.
+# The port is deliberately NOT declared HTTP (no http- name, no appProtocol), like jithendar-com-metrics: for a
+# headless Service with an HTTP port, Istio gives the caller's sidecar no listener per pod address, only routes by
+# Host name. Prometheus scrapes http://<pod IP>:9464, which matches no Host, falls through to PassthroughCluster in
+# plain text, and rag-api's sidecar resets it (the target showed 503). Left undeclared, Istio sniffs HTTP on both
+# sides, so rag-api-callers' `methods: ["GET"]` rule for namespace monitoring still applies (appProtocol: tcp would
+# not: an HTTP-only field never matches TCP, so that ALLOW rule would never match and the scrape would be denied).
 apiVersion: v1
 kind: Service
 metadata:
@@ -305,7 +311,6 @@ spec:
   selector:
     app: rag-api
   ports:
-    - name: http-metrics
+    - name: metrics
       port: 9464
       targetPort: metrics
-      appProtocol: http
