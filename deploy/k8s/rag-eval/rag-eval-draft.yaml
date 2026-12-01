@@ -1,0 +1,81 @@
+# Eval-set drafts (README "Eval sets"): rag-api's image running `python -m rag_api.eval_draft --missing` against
+# rag-api with rag-eval's token. For every collection without a confirmed eval set of its own (rag_api/eval_sets in
+# the image) that holds documents, FAST_LLM_MODEL (Haiku) drafts questions from what it holds (POST /eval/draft: rag-api
+# makes the LLM call, counted as purpose eval_draft), and each one is searched once to list what you review it
+# against. Nothing is stored: the job's log is the YAML, one file per collection after a "# file:" comment. Review it
+# by the rules on top of each file, set status: confirmed, and commit it to app/src/rag_api/eval_sets/ (a PR). No
+# model trains on a collection before its set is confirmed.
+#
+# Suspended: it never runs on a schedule (the schedule below is only required). Run it when a collection has its
+# documents (github_repos after repo-index's first night, seo_intel after seo-agent's sync, sre_knowledge when MOKS SRE
+# writes again):
+#   Argo CD UI: Application moks-rag-eval > CronJob rag-eval-draft > ... > Create Job, then the job's pod > Logs
+#   or: kubectl -n rag create job --from=cronjob/rag-eval-draft rag-eval-draft-$(date +%s)
+#       kubectl -n rag logs job/<that job> > drafts.yaml
+#
+# EVAL_DRAFT_ANSWERABLE and EVAL_DRAFT_NO_ANSWER: how many questions to draft per collection, yours to set (empty: the
+# job refuses). At least 40 questions with 6 no-answer must survive your review (ml/evalset.py), so draft more. Each
+# answerable question is one LLM call with one chunk; the no-answer ones are one call with the collection's doc_ids.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: rag-eval-draft
+  namespace: rag
+  labels:
+    app: rag-eval-draft
+    app.kubernetes.io/part-of: rag
+spec:
+  suspend: true
+  schedule: "0 0 1 1 *"
+  timeZone: "Etc/UTC"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 0  # a retry would spend the tokens again
+      template:
+        metadata:
+          labels:
+            app: rag-eval-draft
+            app.kubernetes.io/part-of: rag
+        spec:
+          serviceAccountName: rag-eval
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: rag-eval-draft
+              image: ghcr.io/mrjithendar/moks-rag-api:latest
+              imagePullPolicy: IfNotPresent
+              command: ["python", "-m", "rag_api.eval_draft"]
+              args:
+                - --url=http://rag-api.rag.svc.cluster.local:8000
+                - --missing
+                - --out=-
+              env:
+                - name: RAG_EVAL_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: rag-eval-rag
+                      key: RAG_EVAL_TOKEN
+                      optional: true
+                - name: EVAL_DRAFT_ANSWERABLE
+                  value: ""
+                - name: EVAL_DRAFT_NO_ANSWER
+                  value: ""
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {}

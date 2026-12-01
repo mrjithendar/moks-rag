@@ -1,4 +1,5 @@
-# Argo CD Application moks-rag-eval (deploy/argocd/rag-eval-app.yaml): the retrieval evaluation job.
+# Argo CD Application moks-rag-eval (deploy/argocd/rag-eval-app.yaml): the retrieval evaluation job (weekly) and the
+# eval-set drafts (suspended, started by hand).
 # It runs the rag-api image; the tag comes from ../rag-api-image, which CI bumps after each build.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
@@ -7,6 +8,7 @@ namespace: rag
 
 resources:
   - rag-eval.yaml
+  - rag-eval-draft.yaml
 
 components:
   - ../rag-api-image

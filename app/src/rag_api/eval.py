@@ -37,6 +37,7 @@ Question files (YAML):
 
     collection: cms_content            # optional, --collection wins
     doc_id_template: "blog:{slug}"     # optional: how `slugs` map to doc_ids
+    status: confirmed                  # only a confirmed set trains models (README "Eval sets")
     questions:
       - id: c01
         question: What is the difference between Helm and Kustomize?
@@ -398,6 +399,8 @@ async def run(
     report: dict[str, Any] = {
         "collection": collection,
         "questions_file": str(path),
+        # Only a confirmed set trains models (ml/evalset.py); a draft can still be measured.
+        "eval_set_status": data.get("status") or "not marked",
         "questions": len(questions),
         "url": args.url,
         "k": ks,

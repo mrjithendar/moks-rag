@@ -23,6 +23,7 @@ newest instead of mixing their chunks.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 import uuid
@@ -90,6 +91,17 @@ class StoredVersion:
     ingest_ts: int
     content_hash: str | None
     chunk_count: int
+
+
+@dataclass
+class Passage:
+    """One chunk of a stored document (its newest version)."""
+
+    doc_id: str
+    chunk_index: int
+    chunk_count: int
+    heading_path: str
+    text: str
 
 
 @dataclass
@@ -541,6 +553,46 @@ class QdrantStore:
                 if offset is None:
                     break
         return found
+
+    async def passage(self, logical: str, doc_id: str, pick: int = 0) -> Passage | None:
+        """One chunk of the newest version of a document, chosen without a random number: the
+        chunks in order, starting at sha256(doc_id) modulo their count, `pick` further on. None
+        when the document is not stored. For drafting eval questions (POST /eval/draft)."""
+        from qdrant_client import models
+
+        physical = (await self._state(logical)).serving
+        match = models.FieldCondition(key="doc_id", match=models.MatchValue(value=doc_id))
+        chunks: dict[int, dict[int, dict[str, Any]]] = {}  # ingest_ts -> chunk_index -> payload
+        offset: Any = None
+        while True:
+            points, offset = await self._client.scroll(
+                collection_name=physical,
+                scroll_filter=models.Filter(must=[match]),
+                limit=_SCROLL_PAGE,
+                offset=offset,
+                with_payload=["chunk_index", "ingest_ts", "heading_path", "text"],
+                with_vectors=False,
+            )
+            for p in points:
+                payload = p.payload or {}
+                version = chunks.setdefault(int(payload.get("ingest_ts") or 0), {})
+                version[int(payload.get("chunk_index") or 0)] = payload
+            if offset is None:
+                break
+        if not chunks:
+            return None
+        newest = chunks[max(chunks)]
+        order = sorted(newest)
+        start = int(hashlib.sha256(doc_id.encode()).hexdigest()[:8], 16)
+        index = order[(start + pick) % len(order)]
+        payload = newest[index]
+        return Passage(
+            doc_id=doc_id,
+            chunk_index=index,
+            chunk_count=len(order),
+            heading_path=str(payload.get("heading_path") or ""),
+            text=str(payload.get("text") or ""),
+        )
 
     async def iter_documents(self, physical: str) -> AsyncIterator[StoredDocument]:
         """Every stored source document (chunk 0 with its `document` payload), newest version per

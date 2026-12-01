@@ -1,4 +1,5 @@
-# CronJob rag-eval: the retrieval evaluation (suspended; started by hand), rag-api's image. README "Retrieval evaluation".
+# CronJobs rag-eval (the retrieval evaluation, weekly) and rag-eval-draft (eval-set drafts, suspended: started by
+# hand), rag-api's image. README "Retrieval evaluation", "Eval sets".
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:

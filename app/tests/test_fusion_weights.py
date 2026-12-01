@@ -221,6 +221,9 @@ async def test_trainer_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     small = eval_set(tmp_path / "small.yaml", answerable=30, no_answer=6)
     await fw.train_collection(ctx, "cms_content", small)
     assert registered[-1]["collecting_data"] and "needs 40 and 6" in registered[-1]["notes"]
+    draft = eval_set(tmp_path / "draft.yaml", answerable=40, no_answer=6, status="draft")
+    await fw.train_collection(ctx, "cms_content", draft)
+    assert registered[-1]["collecting_data"] and "set status: confirmed" in registered[-1]["notes"]
     with pytest.raises(RuntimeError, match="RAG_ML_TOKEN"):
         await fw.train_collection(job.JobContext(None, make_settings(), None), "cms_content", path)
 

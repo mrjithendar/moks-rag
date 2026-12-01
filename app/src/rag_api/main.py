@@ -20,7 +20,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import ValidationError
 
-from rag_api import __version__, metrics, playground
+from rag_api import __version__, drafting, metrics, playground
 from rag_api.auth import (
     AccessLogMiddleware,
     AuthDep,
@@ -55,6 +55,8 @@ from rag_api.models import (
     CollectionsStatusResponse,
     CollectionStatus,
     DeleteDocumentResponse,
+    EvalDraftRequest,
+    EvalDraftResponse,
     FeedbackRequest,
     FeedbackResponse,
     IngestJSONRequest,
@@ -1225,6 +1227,86 @@ def create_app(
             after=payload.override,
         )
         return MlModelsResponse(**registry.overview())
+
+    # --- Eval-set drafts (drafting.py, README "Eval sets") ---
+
+    @app.post("/eval/draft", response_model=EvalDraftResponse, tags=["eval"])
+    async def eval_draft(
+        payload: EvalDraftRequest, request: Request, principal: Principal = AuthDep
+    ) -> EvalDraftResponse:
+        """Questions for a collection's eval set, drafted by FAST_LLM_MODEL from what the
+        collection holds. Drafts only: the owner reviews them before any model trains on them."""
+        principal.require_read(payload.collection)
+        principal.require_evaluate("draft eval questions (POST /eval/draft)")
+        store: QdrantStore = request.app.state.qdrant
+        model = cfg.fast_llm_model
+        extra: dict[str, Any] = {}
+        if payload.kind == "answerable":
+            if payload.doc_id is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="doc_id is required for answerable questions",
+                )
+            passage = await store.passage(payload.collection, payload.doc_id, payload.pick)
+            if passage is None or not passage.text.strip():
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"no document '{payload.doc_id}' in {payload.collection}",
+                )
+            messages = drafting.answerable_messages(
+                payload.collection,
+                passage.doc_id,
+                passage.heading_path,
+                passage.text,
+                payload.count,
+            )
+            extra = {
+                "doc_id": passage.doc_id,
+                "chunk_index": passage.chunk_index,
+                "chunk_count": passage.chunk_count,
+            }
+        else:
+            doc_ids = await store.list_doc_ids(payload.collection)
+            if not doc_ids:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"{payload.collection} holds no documents",
+                )
+            messages = drafting.no_answer_messages(payload.collection, doc_ids, payload.count)
+            extra = {"documents": len(doc_ids)}
+        resp = await complete(
+            request,
+            principal,
+            model=model,
+            purpose="eval_draft",
+            messages=messages,
+            temperature=0.0,
+            max_tokens=1024,
+        )
+        content, _, _ = _extract_answer_and_usage(resp)
+        try:
+            questions = drafting.parse(content, payload.kind, payload.count)
+        except ValueError as exc:
+            raise UpstreamError(
+                "litellm", f"returned no usable questions: {exc}", kind="rejected"
+            ) from exc
+        log_event(
+            "eval_draft",
+            request_id=principal.request_id,
+            service=principal.service_name,
+            collection=payload.collection,
+            kind=payload.kind,
+            model=model,
+            drafted=len(questions),
+            **extra,
+        )
+        return EvalDraftResponse(
+            collection=payload.collection,
+            kind=payload.kind,
+            model=model,
+            questions=questions,
+            **extra,
+        )
 
     # --- Admin: the reranker (rerank.py, README "Retrieval evaluation") ---
 

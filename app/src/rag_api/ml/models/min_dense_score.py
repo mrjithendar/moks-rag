@@ -19,8 +19,8 @@ values estimates how far below the smallest one the next one may fall (order sta
 
 Held-out evaluation: leave-one-out. Each question is judged with the floor calibrated on the other
 questions. The model beats the rule when, held out, it loses no answer the rule finds and rejects
-more no-answer questions than the rule. Needs an eval set of at least 40 questions with at least 6
-no-answer ones (moks-cms's rule for rag_eval.yaml) and two answers found.
+more no-answer questions than the rule. Needs a confirmed eval set of at least 40 questions with at
+least 6 no-answer ones (ml/evalset.py; moks-cms's rule for rag_eval.yaml) and two answers found.
 
 Stored: the floor as one float (npz). `tradeoff` in the metrics lists, for each floor between the
 observed scores, the answers lost and no-answer questions rejected on the whole set: what a floor
@@ -40,7 +40,7 @@ import numpy as np
 from rag_api.config import COLLECTIONS
 from rag_api.eval import SETS_DIR, Question, load_questions
 from rag_api.ml.artifacts import pack
-from rag_api.ml.evalset import TOP_K, is_no_answer, too_small
+from rag_api.ml.evalset import TOP_K, is_no_answer, unusable
 from rag_api.ml.job import JobContext, register_trainer
 from rag_api.ml.kinds import Kind, register_kind
 from rag_api.ml.train import register
@@ -175,10 +175,10 @@ async def train_collection(ctx: JobContext, collection: str, path: Path | None) 
 
     if path is None:
         return await not_yet(f"no eval set for {collection} yet (rag_api/eval_sets)")
-    questions, _ = load_questions(path, None)
-    small = too_small(questions)
-    if small:
-        return await not_yet(small, n=len(questions))
+    questions, data = load_questions(path, None)
+    problem = unusable(questions, data)
+    if problem:
+        return await not_yet(problem, n=len(questions))
     if ctx.rag is None:
         raise RuntimeError("RAG_ML_TOKEN is not set: scripts/issue-service-token.sh rag-ml")
     scores = await collect(ctx.rag, collection, questions)
