@@ -486,6 +486,17 @@ def test_a_repo_is_left_alone_when_its_playground_documents_cannot_be_listed() -
     assert "mrjithendar/moks-rag/old.md" in rag.docs
 
 
+def test_github_connections_are_tried_again() -> None:
+    """A failed connection (TLS handshake or connect timeout, network error) is tried twice more
+    before the repository counts as failed: four tarballs failed that way on 2026-12-02."""
+    from rag_api.repo_index import GITHUB_CONNECT_RETRIES, github_http
+
+    with github_http() as client:
+        transport = client._transport
+        assert isinstance(transport, httpx.HTTPTransport) and client.follow_redirects
+        assert transport._pool._retries == GITHUB_CONNECT_RETRIES == 2
+
+
 def test_main_refuses_a_missing_token_or_config(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -626,6 +626,10 @@ The chat model **`mrjithendar-repos`** answers from the documentation of the Git
 3. Each file is one document, `doc_id` `owner/name/path`, sent to rag-api one at a time: text as text, PDF/DOCX/PPTX as an upload that rag-api converts with docling-serve. Its metadata has `repo`, `path`, `branch`, `url` (the file on GitHub) and `blob_sha`, so an unchanged file is answered `unchanged` without embedding anything, and answers can link to the file.
 4. Then it deletes what is gone: files removed from a repository or no longer matching, and every document of a repository that was deleted, archived or excluded. Nothing is deleted when listing GitHub failed or a repository could not be read.
 
+A connection to GitHub that fails (a TLS handshake or connect timeout, a network error) is tried again twice, 0 s and
+0.5 s later, before the repository counts as failed for that run; an answer from GitHub, or a download cut off midway,
+is not retried.
+
 Files indexed by hand in the [Docling Playground](#docling-playground) are an exception: their conversion is kept while the file is unchanged.
 
 Every file is sent instead, as before incremental runs, with `"full": true` in the config (or `REPO_INDEX_FULL=true`
