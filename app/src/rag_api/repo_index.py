@@ -77,6 +77,11 @@ PLAYGROUND = "playground"
 TEXT_EXTENSIONS = frozenset({".md", ".mdx", ".markdown", ".rst", ".txt", ".adoc"})
 GITHUB_API = "https://api.github.com"
 CODELOAD = "https://codeload.github.com"
+# Connecting to GitHub (API and codeload) is tried again twice when it fails: a TLS handshake or
+# connect timeout, a network error (httpx's transport retries, 0 s then 0.5 s apart). Never an
+# answer, and never in the middle of a download. On 2026-12-02 four tarballs failed at the TLS
+# handshake within one run, and each repository waited for the next run.
+GITHUB_CONNECT_RETRIES = 2
 
 
 # --- configuration --------------------------------------------------------------------------------
@@ -686,6 +691,13 @@ def _summary(totals: Totals, started: float) -> dict[str, Any]:
     }
 
 
+def github_http() -> httpx.Client:
+    """The HTTP client for GitHub: redirects followed, connection failures tried again."""
+    return httpx.Client(
+        follow_redirects=True, transport=httpx.HTTPTransport(retries=GITHUB_CONNECT_RETRIES)
+    )
+
+
 def main() -> int:
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(message)s")
     config_path = os.environ.get("REPO_INDEX_CONFIG", "/etc/repo-index/config.json")
@@ -717,7 +729,7 @@ def main() -> int:
     # early only makes the caller send it again (README "Limits and tuning"). GitHub keeps
     # httpx's defaults.
     with (
-        httpx.Client(follow_redirects=True) as gh_client,
+        github_http() as gh_client,
         httpx.Client(timeout=httpx.Timeout(None, connect=10.0)) as rag_client,
     ):
         github = GitHub(gh_client, os.environ.get("GITHUB_TOKEN") or None)
