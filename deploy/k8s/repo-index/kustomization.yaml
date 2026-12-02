@@ -1,4 +1,4 @@
-# Argo CD Application moks-rag-repo-index (deploy/argocd/repo-index-app.yaml): the nightly GitHub repositories indexer.
+# Argo CD Application moks-rag-repo-index (deploy/argocd/repo-index-app.yaml): the hourly GitHub repositories indexer.
 # It runs the rag-api image; the tag comes from ../rag-api-image, which CI bumps after each build.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization

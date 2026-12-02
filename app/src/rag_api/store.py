@@ -527,12 +527,13 @@ class QdrantStore:
 
         must: list[Any] = [
             models.FieldCondition(key="chunk_index", match=models.MatchValue(value=0)),
-            *self._filter(filters).must,
+            *(self._filter(filters).must if filters else []),
         ]
         found: dict[str, dict[str, Any]] = {}
         newest: dict[str, int] = {}
         for physical in await self.write_targets(logical):
-            await self._ensure_filter_indexes(physical, filters)
+            if filters:
+                await self._ensure_filter_indexes(physical, filters)
             offset: Any = None
             while True:
                 points, offset = await self._client.scroll(

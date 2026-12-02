@@ -382,6 +382,39 @@ def test_delete_by_query_param(client: TestClient) -> None:
     assert resp.json()["collections"] == ["cms_content"]
 
 
+def test_list_documents_with_fields(client: TestClient) -> None:
+    """What repo-index's incremental runs read: each document's blob_sha in one call."""
+
+    def put(doc_id: str, meta: dict[str, Any], text: str = "Notes about the platform.") -> None:
+        ingest(client, "github_repos", doc_id, f"# Title\n\n{text}", metadata=meta)
+
+    repo = "mrjithendar/moks-rag"
+    put(f"{repo}/README.md", {"repo": repo, "path": "README.md", "blob_sha": "aaa"})
+    put(f"{repo}/docs/a.md", {"repo": repo, "path": "docs/a.md", "blob_sha": "bbb"})
+    put("other/x/README.md", {"repo": "other/x"})
+    asked = {"collection": "github_repos", "filters": {"repo": repo}}
+
+    def listed(**extra: Any) -> Any:
+        return client.post("/documents/list", headers=auth(), json={**asked, **extra})
+
+    assert listed(fields=["blob_sha"]).json()["fields"] == {
+        f"{repo}/README.md": {"blob_sha": "aaa"},
+        f"{repo}/docs/a.md": {"blob_sha": "bbb"},
+    }
+    assert listed().json()["fields"] is None  # only when asked
+    # A new version's value; without filters, every document.
+    put(f"{repo}/README.md", {"repo": repo, "path": "README.md", "blob_sha": "ccc"}, "Changed.")
+    every = client.post(
+        "/documents/list",
+        headers=auth(),
+        json={"collection": "github_repos", "fields": ["blob_sha"]},
+    ).json()["fields"]
+    assert every[f"{repo}/README.md"] == {"blob_sha": "ccc"}
+    assert every["other/x/README.md"] == {"blob_sha": None}
+    for name in ("text", "document", "bad key!"):  # metadata only
+        assert listed(fields=[name]).status_code == 422, name
+
+
 def test_list_documents_by_metadata(client: TestClient) -> None:
     def put(repo: str, path: str) -> None:
         meta = {"repo": repo, "path": path}
