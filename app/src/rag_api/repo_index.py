@@ -77,6 +77,7 @@ PLAYGROUND = "playground"
 TEXT_EXTENSIONS = frozenset({".md", ".mdx", ".markdown", ".rst", ".txt", ".adoc"})
 GITHUB_API = "https://api.github.com"
 CODELOAD = "https://codeload.github.com"
+GITHUB_CONNECT_RETRIES = 2
 GITHUB_TIMEOUT = httpx.Timeout(60.0, connect=20.0)
 GITHUB_ATTEMPTS = 3
 GITHUB_RETRY_BACKOFF_S = 1.0
@@ -739,9 +740,12 @@ def _summary(totals: Totals, started: float) -> dict[str, Any]:
 
 
 def github_http() -> httpx.Client:
-    """The HTTP client for GitHub: redirects followed, connection failures tried again."""
+    """The HTTP client for GitHub: redirects followed, generous timeout, connection failures tried
+    again."""
     return httpx.Client(
-        follow_redirects=True, transport=httpx.HTTPTransport(retries=GITHUB_CONNECT_RETRIES)
+        follow_redirects=True,
+        timeout=GITHUB_TIMEOUT,
+        transport=httpx.HTTPTransport(retries=GITHUB_CONNECT_RETRIES),
     )
 
 
@@ -777,7 +781,7 @@ def main() -> int:
     # generous connect/read timeout because httpx's 5s default trips on slow TLS handshakes to
     # codeload.github.com.
     with (
-        httpx.Client(follow_redirects=True, timeout=GITHUB_TIMEOUT) as gh_client,
+        github_http() as gh_client,
         httpx.Client(timeout=httpx.Timeout(None, connect=10.0)) as rag_client,
     ):
         github = GitHub(gh_client, os.environ.get("GITHUB_TOKEN") or None)
