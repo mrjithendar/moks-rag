@@ -738,6 +738,13 @@ def _summary(totals: Totals, started: float) -> dict[str, Any]:
     }
 
 
+def github_http() -> httpx.Client:
+    """The HTTP client for GitHub: redirects followed, connection failures tried again."""
+    return httpx.Client(
+        follow_redirects=True, transport=httpx.HTTPTransport(retries=GITHUB_CONNECT_RETRIES)
+    )
+
+
 def main() -> int:
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(message)s")
     config_path = os.environ.get("REPO_INDEX_CONFIG", "/etc/repo-index/config.json")

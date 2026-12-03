@@ -13,9 +13,10 @@
 #   or: kubectl -n rag create job --from=cronjob/rag-eval-draft rag-eval-draft-$(date +%s)
 #       kubectl -n rag logs job/<that job> > drafts.yaml
 #
-# EVAL_DRAFT_ANSWERABLE and EVAL_DRAFT_NO_ANSWER: how many questions to draft per collection, yours to set (empty: the
-# job refuses). At least 40 questions with 6 no-answer must survive your review (ml/evalset.py), so draft more. Each
-# answerable question is one LLM call with one chunk; the no-answer ones are one call with the collection's doc_ids.
+# EVAL_DRAFT_ANSWERABLE and EVAL_DRAFT_NO_ANSWER: how many questions to draft per collection (the owner's choice,
+# 2026-12-02: 50 and 10; empty: the job refuses). At least 40 questions with 6 no-answer must survive the review
+# (ml/evalset.py), so this leaves room to drop about a fifth. Each answerable question is one LLM call with one chunk;
+# the no-answer ones are one call with the collection's doc_ids: 51 calls per collection.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -65,9 +66,9 @@ spec:
                       key: RAG_EVAL_TOKEN
                       optional: true
                 - name: EVAL_DRAFT_ANSWERABLE
-                  value: ""
+                  value: "50"
                 - name: EVAL_DRAFT_NO_ANSWER
-                  value: ""
+                  value: "10"
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true

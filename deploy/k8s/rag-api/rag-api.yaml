@@ -130,10 +130,15 @@ spec:
                   name: rag-api-access
                   key: policy.json
             # --- Limits: empty = no limit. The owner sets the numbers. ---
+            # 2 (owner, 2026-12-02): this container's CPU limit. Since moks-cms D-119 Ask the Blog searches here, so a
+            # bulk reindex must not take the pod over; further ingests wait (rag_api_ingests_waiting).
             - name: INGEST_MAX_CONCURRENCY # ingests embedding at once; queries never wait for a slot
-              value: ""
+              value: "2"
+            # 20 MiB (owner, 2026-12-02): a post is tens of KB; the body is held in memory inside the 768Mi limit.
+            # A larger file (a PDF from repo-index) is answered 413 on every run until an `exclude` glob covers it or
+            # repo-index's max_file_bytes is set (deploy/k8s/repo-index/repo-index.yaml).
             - name: MAX_UPLOAD_BYTES # largest /ingest body
-              value: ""
+              value: "20971520"
             - name: DOCLING_TIMEOUT_SECONDS # one file conversion in docling-serve
               value: ""
             - name: MAX_HISTORY_MESSAGES # earlier chat messages forwarded to the model
