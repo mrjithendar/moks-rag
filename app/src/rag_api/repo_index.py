@@ -77,11 +77,14 @@ PLAYGROUND = "playground"
 TEXT_EXTENSIONS = frozenset({".md", ".mdx", ".markdown", ".rst", ".txt", ".adoc"})
 GITHUB_API = "https://api.github.com"
 CODELOAD = "https://codeload.github.com"
-# Connecting to GitHub (API and codeload) is tried again twice when it fails: a TLS handshake or
-# connect timeout, a network error (httpx's transport retries, 0 s then 0.5 s apart). Never an
-# answer, and never in the middle of a download. On 2026-12-02 four tarballs failed at the TLS
-# handshake within one run, and each repository waited for the next run.
-GITHUB_CONNECT_RETRIES = 2
+GITHUB_TIMEOUT = httpx.Timeout(60.0, connect=20.0)
+GITHUB_ATTEMPTS = 3
+GITHUB_RETRY_BACKOFF_S = 1.0
+_RETRYABLE_GITHUB_ERRORS = (
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.RemoteProtocolError,
+)
 
 
 # --- configuration --------------------------------------------------------------------------------
@@ -209,19 +212,50 @@ class GitHubError(Exception):
 
 
 class GitHub:
-    def __init__(self, client: httpx.Client, token: str | None) -> None:
+    def __init__(
+        self,
+        client: httpx.Client,
+        token: str | None,
+        *,
+        attempts: int = GITHUB_ATTEMPTS,
+        retry_backoff_s: float = GITHUB_RETRY_BACKOFF_S,
+    ) -> None:
         self._client = client
+        self._attempts = max(1, attempts)
+        self._retry_backoff_s = retry_backoff_s
         self._api_headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
             **({"Authorization": f"Bearer {token}"} if token else {}),
         }
 
+    def _sleep_before_retry(self, url: str, attempt: int, exc: Exception) -> None:
+        delay = self._retry_backoff_s * attempt
+        emit(
+            logger,
+            "repo_index_github_retry",
+            level=logging.WARNING,
+            url=url,
+            attempt=attempt,
+            max_attempts=self._attempts,
+            delay_s=delay,
+            error=f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__,
+        )
+        if delay > 0:
+            time.sleep(delay)
+
     def _get_json(self, url: str) -> tuple[Any, httpx.Response]:
-        try:
-            resp = self._client.get(url, headers=self._api_headers)
-        except httpx.HTTPError as exc:
-            raise GitHubError(f"{url}: {type(exc).__name__}") from exc
+        for attempt in range(1, self._attempts + 1):
+            try:
+                resp = self._client.get(url, headers=self._api_headers)
+                break
+            except _RETRYABLE_GITHUB_ERRORS as exc:
+                if attempt < self._attempts:
+                    self._sleep_before_retry(url, attempt, exc)
+                    continue
+                raise GitHubError(f"{url}: {type(exc).__name__}") from exc
+            except httpx.HTTPError as exc:
+                raise GitHubError(f"{url}: {type(exc).__name__}") from exc
         if resp.status_code != 200:
             raise self._error(url, resp)
         return resp.json(), resp
@@ -281,35 +315,48 @@ class GitHub:
         streamed from codeload (nothing written to disk). Paths in `always` are yielded whatever
         the globs and max_bytes say; with `only`, nothing else is."""
         url = f"{CODELOAD}/{repo.full_name}/tar.gz/{quote(repo.branch, safe='')}"
-        try:
-            with self._client.stream("GET", url) as resp:
-                if resp.status_code != 200:
-                    raise GitHubError(f"{url}: HTTP {resp.status_code}")
-                stream = io.BufferedReader(_ByteStream(resp.iter_bytes()))
-                with tarfile.open(fileobj=stream, mode="r|gz") as tar:
-                    for member in tar:
-                        if not member.isfile():
-                            continue
-                        _, _, path = member.name.partition("/")  # "<name>-<branch>/<path>"
-                        if not path or not (path in always or wants.wants(path)):
-                            continue
-                        if only is not None and path not in only:
-                            continue
-                        if path not in always and max_bytes is not None and member.size > max_bytes:
-                            emit(
-                                logger,
-                                "repo_index_file_skipped",
-                                repo=repo.full_name,
-                                path=path,
-                                reason="larger than max_file_bytes",
-                                bytes=member.size,
-                            )
-                            continue
-                        handle = tar.extractfile(member)
-                        if handle is not None:
-                            yield path, handle.read()
-        except (httpx.HTTPError, tarfile.TarError, OSError, EOFError) as exc:
-            raise GitHubError(f"{url}: {type(exc).__name__}: {exc}") from exc
+        for attempt in range(1, self._attempts + 1):
+            collected: list[tuple[str, bytes]] = []
+            try:
+                with self._client.stream("GET", url) as resp:
+                    if resp.status_code != 200:
+                        raise GitHubError(f"{url}: HTTP {resp.status_code}")
+                    stream = io.BufferedReader(_ByteStream(resp.iter_bytes()))
+                    with tarfile.open(fileobj=stream, mode="r|gz") as tar:
+                        for member in tar:
+                            if not member.isfile():
+                                continue
+                            _, _, path = member.name.partition("/")  # "<name>-<branch>/<path>"
+                            if not path or not (path in always or wants.wants(path)):
+                                continue
+                            if only is not None and path not in only:
+                                continue
+                            if (
+                                path not in always
+                                and max_bytes is not None
+                                and member.size > max_bytes
+                            ):
+                                emit(
+                                    logger,
+                                    "repo_index_file_skipped",
+                                    repo=repo.full_name,
+                                    path=path,
+                                    reason="larger than max_file_bytes",
+                                    bytes=member.size,
+                                )
+                                continue
+                            handle = tar.extractfile(member)
+                            if handle is not None:
+                                collected.append((path, handle.read()))
+                yield from collected
+                return
+            except _RETRYABLE_GITHUB_ERRORS as exc:
+                if attempt < self._attempts:
+                    self._sleep_before_retry(url, attempt, exc)
+                    continue
+                raise GitHubError(f"{url}: {type(exc).__name__}: {exc}") from exc
+            except (httpx.HTTPError, tarfile.TarError, OSError, EOFError) as exc:
+                raise GitHubError(f"{url}: {type(exc).__name__}: {exc}") from exc
 
 
 class _ByteStream(io.RawIOBase):
@@ -726,10 +773,11 @@ def main() -> int:
         return 2
     rag_url = os.environ.get("RAG_URL", "http://rag-api.rag.svc.cluster.local:8000")
     # No read timeout towards rag-api: an ingest takes as long as bge-m3 needs, and giving up
-    # early only makes the caller send it again (README "Limits and tuning"). GitHub keeps
-    # httpx's defaults.
+    # early only makes the caller send it again (README "Limits and tuning"). GitHub gets a
+    # generous connect/read timeout because httpx's 5s default trips on slow TLS handshakes to
+    # codeload.github.com.
     with (
-        github_http() as gh_client,
+        httpx.Client(follow_redirects=True, timeout=GITHUB_TIMEOUT) as gh_client,
         httpx.Client(timeout=httpx.Timeout(None, connect=10.0)) as rag_client,
     ):
         github = GitHub(gh_client, os.environ.get("GITHUB_TOKEN") or None)

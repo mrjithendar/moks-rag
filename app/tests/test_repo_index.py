@@ -508,3 +508,60 @@ def test_main_refuses_a_missing_token_or_config(
     monkeypatch.setenv("RAG_BEARER_TOKEN", "t")
     monkeypatch.setenv("REPO_INDEX_CONFIG", str(tmp_path / "missing.json"))
     assert main() == 2
+
+
+def test_transient_github_timeouts_are_retried() -> None:
+    gh, rag = FakeGitHub(), FakeRag()
+    base = gh.handler
+    timeouts_left = {"api": 1, "codeload": 2}
+
+    def flaky(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.github.com" and timeouts_left["api"] > 0:
+            timeouts_left["api"] -= 1
+            raise httpx.ConnectTimeout("The handshake operation timed out")
+        if (
+            request.url.host == "codeload.github.com"
+            and "moks-rag" in request.url.path
+            and timeouts_left["codeload"] > 0
+        ):
+            timeouts_left["codeload"] -= 1
+            raise httpx.ConnectTimeout("The handshake operation timed out")
+        return base(request)
+
+    github = GitHub(
+        httpx.Client(transport=httpx.MockTransport(flaky)), None, attempts=3, retry_backoff_s=0.0
+    )
+    api = RagApi(
+        httpx.Client(transport=httpx.MockTransport(rag.handler)), "http://rag", "indexer-token"
+    )
+    totals = run(github, api, Config.from_json(json.dumps(CONFIG)))
+    assert totals.failed == 0 and totals.indexed == 4
+    assert timeouts_left == {"api": 0, "codeload": 0}
+
+
+def test_persistent_github_timeout_fails_after_retries_and_keeps_docs() -> None:
+    gh, rag = FakeGitHub(), FakeRag()
+    rag.docs = {"mrjithendar/moks-rag/README.md": stored("mrjithendar/moks-rag", "README.md")}
+    base = gh.handler
+    codeload_attempts = 0
+
+    def always_timeout(request: httpx.Request) -> httpx.Response:
+        nonlocal codeload_attempts
+        if request.url.host == "codeload.github.com" and "moks-rag" in request.url.path:
+            codeload_attempts += 1
+            raise httpx.ConnectTimeout("The handshake operation timed out")
+        return base(request)
+
+    github = GitHub(
+        httpx.Client(transport=httpx.MockTransport(always_timeout)),
+        None,
+        attempts=3,
+        retry_backoff_s=0.0,
+    )
+    api = RagApi(
+        httpx.Client(transport=httpx.MockTransport(rag.handler)), "http://rag", "indexer-token"
+    )
+    totals = run(github, api, Config.from_json(json.dumps(CONFIG)))
+    assert codeload_attempts == 3
+    assert totals.failed == 1 and "ConnectTimeout" in totals.errors[0]
+    assert "mrjithendar/moks-rag/README.md" in rag.docs and rag.deleted == []

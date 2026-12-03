@@ -28,6 +28,7 @@ data:
       ],
       "exclude": [
         "mrjithendar/jithendar.com:content/**",
+        "mrjithendar/roboshop-ai-app:docs/demo-scenarios/README.md",
         "**/node_modules/**", "**/vendor/**", "**/dist/**", "**/build/**", "**/.next/**", "**/.venv/**",
         "**/.github/**", "**/fixtures/**", "**/diagrams/**",
         "**/requirements*.txt", "**/LICENSE*", "**/robots.txt"
