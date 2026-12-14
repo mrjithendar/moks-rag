@@ -65,6 +65,9 @@ spec:
 ---
 # Allow the Istio ingress gateway to reach docling-serve for https://jithendar.com/docling (VirtualService
 # docling-serve). The gateway has already checked the login.
+# seo-agent (namespace jithendar, service account seo-agent-manager) converts documents for the lab's research mode
+# (moks-cms KAN-109): POST /v1/convert/source with the document in the body. Only that call, only that account; the lab
+# pod itself never reaches Docling.
 apiVersion: security.istio.io/v1
 kind: AuthorizationPolicy
 metadata:
@@ -84,4 +87,12 @@ spec:
             namespaces: ["istio-ingress"]
       to:
         - operation:
+            ports: ["5001"]
+    - from:
+        - source:
+            principals: ["cluster.local/ns/jithendar/sa/seo-agent-manager"]
+      to:
+        - operation:
+            methods: ["POST"]
+            paths: ["/v1/convert/source"]
             ports: ["5001"]
