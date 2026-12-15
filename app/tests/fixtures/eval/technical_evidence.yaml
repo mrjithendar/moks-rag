@@ -1,0 +1,38 @@
+# A test fixture for the evidence metrics (tests/test_eval_evidence.py), not a bundled eval set: the doc_ids
+# and passages exist only in the test's fake rag-api. Representative topics: Kubernetes, AWS, Terraform, Python, AI.
+collection: technical_docs
+status: draft
+questions:
+  - id: k8s
+    question: How long does Kubernetes wait before killing a pod on delete?
+    expected: ["docs:k8s-pod-lifecycle"]
+    evidence: ["terminationGracePeriodSeconds", "30 seconds"]
+    type: fact
+    tags: [kubernetes]
+  - id: aws
+    question: Can I turn off versioning on an S3 bucket?
+    expected: ["docs:s3-versioning"]
+    evidence: ["can never return to an unversioned state"]
+    type: fact
+    tags: [aws]
+  - id: terraform
+    question: Which argument enables S3 native state locking in Terraform?
+    expected: ["docs:terraform-s3-backend"]
+    evidence: ["use_lockfile"]
+    type: fact
+    tags: [terraform]
+  - id: python
+    question: What does asyncio.TaskGroup do when a task fails?
+    expected: ["docs:python-asyncio-task"]
+    evidence: ["the remaining tasks in the group are cancelled"]
+    type: fact
+    tags: [python]
+  - id: ai
+    question: What is retrieval-augmented generation?
+    expected: ["paper:rag-lewis-2020", "blog:rag-explained"]
+    evidence: ["non-parametric memory"]
+    type: concept
+    tags: [ai]
+  - id: none
+    question: How do I configure the flux capacitor in Kubernetes?
+    type: no-answer

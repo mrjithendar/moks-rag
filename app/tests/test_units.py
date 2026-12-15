@@ -579,6 +579,7 @@ def test_eval_summary_and_slug_template(tmp_path: Path) -> None:
     ]
     report = summarize(outcomes, [1, 3])
     assert report["all"] == {
+        **report["all"],  # Phase 07: precision, nDCG and citation support are tested on their own
         "questions": 2,
         "recall@1": 0.5,
         "recall@3": 1.0,
