@@ -782,7 +782,12 @@ no access line, no httpx line for the Qdrant call `/ready` makes. They are still
 
 `python -m rag_api.eval` asks a running rag-api a question set (`POST /query` with `include_answer: false`, so no LLM
 cost) and reports Recall@k, MRR, per type and tag, misses, what no-answer questions got back (with `dense_score`, to
-calibrate `min_dense_score`), and the server-side time of each step. Question sets shipped in the image
+calibrate `min_dense_score`), and the server-side time of each step. It also reports precision@k and nDCG@k (retrieval
+relevance), citation support@k (questions with `evidence:` phrases: whether a chunk of the first k documents says it,
+so a citation to it would hold), no-answer accuracy and the false-abstention rate (`--no-answer-threshold`, else
+`--min-dense-score`), and the duplicate evidence rate (chunks that repeat a passage already in the same answer);
+`--compare-rerank` adds the reranker's change in each. These are measured only on a real run: no report fills in a
+number it did not measure. The eval set format, with `evidence`, is in `rag_api/eval.py`'s docstring. Question sets shipped in the image
 (`app/src/rag_api/eval_sets/`, [Eval sets](docs/ML.md#eval-sets)): **`cms_content`**, moks-seo-agent's 95-question blog set (11
 no-answer), copied from moks-cms (`seo-agent/app/data/rag_eval.yaml` at e390cba, the file's header says how); copy it
 again when it changes there. Run it before and after any retrieval change (chunking, reranker, floor) and compare. The

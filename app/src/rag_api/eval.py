@@ -1,9 +1,10 @@
-"""Retrieval evaluation against a running rag-api: Recall@k, MRR, what no-answer questions get back,
-and what the reranker changes and costs.
+"""Retrieval evaluation against a running rag-api: Recall@k, MRR, precision and nDCG at k,
+citation support, no-answer accuracy, duplicate evidence, retrieval latency, and what the reranker
+changes and costs.
 
     python -m rag_api.eval --url http://127.0.0.1:8000 --questions cms_content \\
         [--collection cms_content] [--k 1 3 5] [--top-k 20] [--min-dense-score 0.5] \\
-        [--rerank default|on|off] [--json report.json]
+        [--rerank default|on|off] [--no-answer-threshold 0.5] [--json report.json]
 
     python -m rag_api.eval --questions cms_content --compare-rerank \\
         [--rerank-candidates N [N ...]] [--min-recall3-gain G --max-p95-ms MS] [--check-model] \\
@@ -46,6 +47,29 @@ Question files (YAML):
       - id: n01
         question: How do I run Kafka on Windows?
         type: no-answer                  # nothing should be retrieved convincingly
+      - id: k01
+        question: How long does Kubernetes wait before killing a pod on delete?
+        expected: ["docs:k8s-pod-lifecycle"]
+        evidence: ["terminationGracePeriodSeconds", "30 seconds"]  # optional, see below
+
+Metrics, per pass (the answerable questions, overall, by type and by tag):
+
+- recall@k: an expected document is among the first k distinct documents; mrr: 1/rank of the first.
+- precision@k and ndcg@k (retrieval relevance): the share of the first k documents that are
+  expected, and the binary nDCG of that order (1.0 = every expected document first).
+- citation_support@k (questions with `evidence` only): some chunk of the first k documents contains
+  every `evidence` phrase (case, spacing and quote marks ignored), so a citation to it would support
+  the answer. A question can find the right document and still miss the passage that supports it.
+- duplicate_evidence_rate: the share of returned chunks whose text repeats an earlier chunk of the
+  same answer (the same passage indexed twice, or under two doc_ids). Over every question.
+- no_answer.accuracy: a no-answer question is answered correctly when nothing comes back, or (with
+  --no-answer-threshold, else --min-dense-score) when the best dense score is under the threshold;
+  false_abstention_rate is the share of answerable questions that would be refused that way.
+- latency_ms: client round trip and the server's embed, search and rerank times (p50, p95, max).
+
+--compare-rerank also reports each on-pass's change in precision@3, ndcg@3, citation_support@3 and
+the duplicate rate (reranking effectiveness beyond Recall@k). Numbers come only from a real run
+against a real collection: nothing here estimates or fills in a metric that was not measured.
 """
 
 from __future__ import annotations
@@ -58,6 +82,7 @@ import math
 import os
 import sys
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -77,6 +102,7 @@ class Question:
     expected: list[str]
     type: str = "other"
     tags: list[str] = field(default_factory=list)
+    evidence: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -88,12 +114,57 @@ class Outcome:
     rerank_candidates: int = 0
     timings_ms: dict[str, float] = field(default_factory=dict)
     client_ms: float | None = None
+    chunks: list[tuple[str, str]] = field(default_factory=list)  # (doc_id, text), in answer order
 
     def rank(self) -> int | None:
         for i, doc_id in enumerate(self.ranked_doc_ids, start=1):
             if doc_id in self.question.expected:
                 return i
         return None
+
+    def precision(self, k: int) -> float:
+        top = self.ranked_doc_ids[:k]
+        return sum(1 for d in top if d in self.question.expected) / k if k else 0.0
+
+    def ndcg(self, k: int) -> float:
+        """Binary nDCG@k: each expected document is equally relevant, counted once."""
+        gains = [1.0 if d in self.question.expected else 0.0 for d in self.ranked_doc_ids[:k]]
+        dcg = sum(g / math.log2(i + 2) for i, g in enumerate(gains))
+        ideal = sum(1.0 / math.log2(i + 2) for i in range(min(k, len(set(self.question.expected)))))
+        return dcg / ideal if ideal else 0.0
+
+    def supported(self, k: int) -> bool | None:
+        """Whether a chunk of the first k documents contains every evidence phrase (None when the
+        question gives none)."""
+        phrases = [normalize(p) for p in self.question.evidence if normalize(p)]
+        if not phrases:
+            return None
+        top = set(self.ranked_doc_ids[:k])
+        return any(
+            doc_id in top and all(p in normalize(text) for p in phrases)
+            for doc_id, text in self.chunks
+        )
+
+    def duplicates(self) -> int:
+        seen: set[str] = set()
+        dup = 0
+        for _, text in self.chunks:
+            key = normalize(text)
+            if not key:
+                continue
+            dup += key in seen
+            seen.add(key)
+        return dup
+
+
+QUOTES = str.maketrans(
+    {"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-"}
+)
+
+
+def normalize(text: str) -> str:
+    """Text as compared for evidence and duplicates: NFKC, lower case, plain quotes, one space."""
+    return " ".join(unicodedata.normalize("NFKC", text).translate(QUOTES).lower().split())
 
 
 @dataclass
@@ -134,6 +205,7 @@ def load_questions(
                 expected=expected,
                 type=str(raw.get("type") or ("no-answer" if not expected else "other")),
                 tags=[str(t) for t in raw.get("tags") or []],
+                evidence=[str(e) for e in raw.get("evidence") or []],
             )
         )
     return out, data
@@ -152,7 +224,17 @@ def answerable(outcomes: list[Outcome]) -> list[Outcome]:
     return [o for o in outcomes if o.question.type != NO_ANSWER and o.question.expected]
 
 
-def summarize(outcomes: list[Outcome], ks: list[int]) -> dict[str, Any]:
+def abstains(o: Outcome, threshold: float | None) -> bool:
+    """Whether a search would count as "nothing found": no document, or a best dense score under the
+    threshold (when one is given)."""
+    if not o.ranked_doc_ids:
+        return True
+    return threshold is not None and (o.top_dense is None or o.top_dense < threshold)
+
+
+def summarize(
+    outcomes: list[Outcome], ks: list[int], no_answer_threshold: float | None = None
+) -> dict[str, Any]:
     with_answer = answerable(outcomes)
     no_answer = [o for o in outcomes if o.question.type == NO_ANSWER]
 
@@ -165,6 +247,17 @@ def summarize(outcomes: list[Outcome], ks: list[int]) -> dict[str, Any]:
         for k in ks:
             result[f"recall@{k}"] = round(sum(1 for r in ranks if r is not None and r <= k) / n, 4)
         result["mrr"] = round(sum(1.0 / r for r in ranks if r) / n, 4)
+        for k in ks:
+            result[f"precision@{k}"] = round(sum(o.precision(k) for o in items) / n, 4)
+            result[f"ndcg@{k}"] = round(sum(o.ndcg(k) for o in items) / n, 4)
+        with_evidence = [o for o in items if o.question.evidence]
+        result["with_evidence"] = len(with_evidence)
+        for k in ks:
+            result[f"citation_support@{k}"] = (
+                round(sum(1 for o in with_evidence if o.supported(k)) / len(with_evidence), 4)
+                if with_evidence
+                else None
+            )
         return result
 
     report: dict[str, Any] = {"all": block(with_answer), "by_type": {}, "by_tag": {}}
@@ -176,6 +269,24 @@ def summarize(outcomes: list[Outcome], ks: list[int]) -> dict[str, Any]:
         "questions": len(no_answer),
         "returned_something": sum(1 for o in no_answer if o.ranked_doc_ids),
         "top_dense_scores": [o.top_dense for o in no_answer],
+        "threshold": no_answer_threshold,
+        "accuracy": (
+            round(sum(abstains(o, no_answer_threshold) for o in no_answer) / len(no_answer), 4)
+            if no_answer
+            else None
+        ),
+        "false_abstention_rate": (
+            round(sum(abstains(o, no_answer_threshold) for o in with_answer) / len(with_answer), 4)
+            if with_answer
+            else None
+        ),
+    }
+    chunks = sum(len(o.chunks) for o in outcomes)
+    dups = sum(o.duplicates() for o in outcomes)
+    report["duplicates"] = {
+        "chunks": chunks,
+        "duplicate_chunks": dups,
+        "duplicate_evidence_rate": round(dups / chunks, 4) if chunks else None,
     }
     report["misses"] = [
         {"id": o.question.id, "expected": o.question.expected, "got": o.ranked_doc_ids[: max(ks)]}
@@ -251,6 +362,34 @@ def compare(
     mrr_off = sum(rr(o) for o in answerable(baseline)) / n if n else 0.0
     mrr_on = sum(rr(o) for o in answerable(candidate)) / n if n else 0.0
     result["mrr"] = {"off": round(mrr_off, 4), "on": round(mrr_on, 4)}
+
+    def mean(items: list[Outcome], value: Any) -> float | None:
+        vals = [v for v in (value(o) for o in items) if v is not None]
+        return round(sum(vals) / len(vals), 4) if vals else None
+
+    def delta(name: str, value: Any, items: Any = answerable) -> None:
+        off_v, on_v = mean(items(baseline), value), mean(items(candidate), value)
+        result[name] = {
+            "off": off_v,
+            "on": on_v,
+            "gain_points": round((on_v - off_v) * 100, 2)
+            if off_v is not None and on_v is not None
+            else None,
+        }
+
+    if 3 in ks:
+        delta("precision@3", lambda o: o.precision(3))
+        delta("ndcg@3", lambda o: o.ndcg(3))
+        delta(
+            "citation_support@3",
+            lambda o: None if o.supported(3) is None else float(o.supported(3)),
+        )
+
+    def dup_rate(items: list[Outcome]) -> float | None:
+        chunks = sum(len(o.chunks) for o in items)
+        return round(sum(o.duplicates() for o in items) / chunks, 4) if chunks else None
+
+    result["duplicate_evidence_rate"] = {"off": dup_rate(baseline), "on": dup_rate(candidate)}
     moved = [
         (o.question.id, rr(base_by_id.get(o.question.id)), rr(o)) for o in answerable(candidate)
     ]
@@ -369,6 +508,7 @@ async def run_pass(
                 rerank_candidates=int(data.get("rerank_candidates") or 0),
                 timings_ms=dict(data.get("timings_ms") or {}),
                 client_ms=elapsed,
+                chunks=[(str(s.get("doc_id") or ""), str(s.get("text") or "")) for s in sources],
             )
         )
     return outcomes
@@ -390,6 +530,9 @@ async def run(
     if gated and 3 not in ks:
         raise SystemExit("the verdict reads Recall@3: include 3 in --k")
     passes = plan(args)
+    threshold = (
+        args.no_answer_threshold if args.no_answer_threshold is not None else args.min_dense_score
+    )
     token = os.environ.get("RAG_EVAL_TOKEN", "")
     if not token:
         raise SystemExit("set RAG_EVAL_TOKEN")
@@ -406,6 +549,7 @@ async def run(
         "k": ks,
         "top_k": top_k,
         "min_dense_score": args.min_dense_score,
+        "no_answer_threshold": threshold,
     }
     if args.check_model:
         from rag_api.rerank_check import run as check_model
@@ -426,7 +570,7 @@ async def run(
             "name": p.name,
             "rerank": p.rerank,
             "rerank_candidates_requested": p.candidates,
-            **summarize(results[p.name], ks),
+            **summarize(results[p.name], ks, threshold),
             "latency_ms": latency(results[p.name]),
             "reranker": reranker_summary(results[p.name]),
             **note(p, top_k),
@@ -506,9 +650,16 @@ def headline(report: dict[str, Any]) -> list[str]:
     """One line per result, for the log's last lines."""
     lines = []
     for p in report.get("passes", []):
-        r3 = p["all"].get("recall@3")
+        a = p["all"]
         p95 = p["latency_ms"]["rerank"]["p95"]
-        lines.append(f"{p['name']}: Recall@3 {r3}, MRR {p['all'].get('mrr')}, rerank p95 {p95} ms")
+        lines.append(
+            f"{p['name']}: Recall@3 {a.get('recall@3')}, MRR {a.get('mrr')}"
+            f", nDCG@3 {a.get('ndcg@3')}"
+            f", citation support@3 {a.get('citation_support@3')}"
+            f", no-answer accuracy {p['no_answer'].get('accuracy')}"
+            f", duplicate rate {p['duplicates'].get('duplicate_evidence_rate')}"
+            f", search p95 {p['latency_ms']['client']['p95']} ms, rerank p95 {p95} ms"
+        )
         if p.get("note"):
             lines.append(f"  note: {p['note']}")
     for name, c in (report.get("compare") or {}).items():
@@ -541,6 +692,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--k", type=int, nargs="+", default=[1, 3, 5])
     parser.add_argument("--top-k", type=int, help="chunks per search (default 4 x the largest k)")
     parser.add_argument("--min-dense-score", type=float)
+    parser.add_argument(
+        "--no-answer-threshold",
+        type=float,
+        help="best dense score under which a search counts as no answer "
+        "(default --min-dense-score)",
+    )
     parser.add_argument("--rerank", choices=["default", "on", "off"], default="default")
     parser.add_argument("--compare-rerank", action="store_true")
     parser.add_argument("--rerank-candidates", type=int, nargs="+")
