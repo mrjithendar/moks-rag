@@ -1,6 +1,6 @@
 # The cms_content evaluation set for `python -m rag_api.eval --questions cms_content` (CronJob rag-eval).
 #
-# A copy of mrjithendar/moks-cms seo-agent/app/data/rag_eval.yaml at commit e390cba (2026-11-26), unchanged below the
+# A copy of mrjithendar/moks-cms seo-agent/app/data/rag_eval.yaml at commit 5cfd18a (2026-12-16), unchanged below the
 # keys added here (collection, doc_id_template, status): moks-cms indexes a post as "<post collection>:<slug>"
 # (src/lib/rag/sync.ts ragDocId), so `slugs` become "blog:<slug>". The image needs the file, hence the copy. moks-cms's
 # file stays the one to edit: when it changes, copy it here again and note the commit.
@@ -21,6 +21,10 @@ status: confirmed
 #   type:    concept | how-to | exact-term (a command, flag, config key, error string or version) | troubleshooting |
 #            no-answer (not covered on the site: retrieval should give the grader nothing convincing)
 #   tags:    optional, reported per tag: paraphrase | multi-hop | exact | near-miss (the hard set, ids x01…)
+#   evidence: optional, short phrases copied word for word from the answering section (no markdown markers). moks-rag's
+#            evaluation counts a question as citation-supported at k when one chunk of its first k documents holds every
+#            phrase (citation_support@k); this service ignores the key. tests/test_rag_eval_evidence.py checks each
+#            phrase against tests/fixtures/rag_corpus. When an article's wording changes, fix its phrase here.
 # Rules for editing: keep at least 40 questions and at least 6 no-answer; don't tune questions to a retriever (write
 # them the way a reader would ask); when an article is renamed or restructured, fix its slugs/anchors here.
 version: 1
@@ -31,11 +35,13 @@ questions:
     type: concept
     slugs: [15-essential-kubernetes-tools-devops-engineers-2026-part-1]
     anchors: [helm-or-kustomize, 4-kustomize-configuration-without-templates, 1-helm-the-kubernetes-package-manager]
+    evidence: ["Kustomize patches plain YAML per environment with no templates or release state"]
   - id: c02
     question: Should I use KEDA or the Horizontal Pod Autoscaler?
     type: concept
     slugs: [15-essential-kubernetes-tools-devops-engineers-2026-part-2]
     anchors: [keda-or-hpa, 9-keda-event-driven-autoscaling]
+    evidence: ["Never target one Deployment with both"]
   - id: c03
     question: Why run one shared PostgreSQL cluster for all apps instead of a database per app?
     type: concept
@@ -76,6 +82,7 @@ questions:
     type: concept
     slugs: [roboshop-ai-gateway]
     anchors: [how-it-differs-from-an-ingress-a-proxy-and-an-api-gateway]
+    evidence: ["NGINX refuses to let a browser reach chat directly"]
   - id: c11
     question: Monolith or microservices, which should a new system start with?
     type: concept
@@ -128,6 +135,7 @@ questions:
     type: how-to
     slugs: [deploy-roboshop-ai-amazon-eks]
     anchors: [step-1-create-the-aws-layer-with-terraform, step-2-register-the-cluster-with-the-argo-cd-hub, how-the-pieces-connect]
+    evidence: ["turning off the creator's implicit admin means every administrator is named in code"]
   - id: h07
     question: How do I rotate a database password for one application on CloudNativePG?
     type: how-to
@@ -148,6 +156,7 @@ questions:
     type: how-to
     slugs: [fastapi-and-fastmcp-ai-projects, roboshop-ai-mcp-server]
     anchors: [how-tools-are-registered, how-tools-are-defined]
+    evidence: ["with a hand-written JSON Schema"]
   - id: h11
     question: How do I prepare for a DevOps interview in a few weeks?
     type: how-to
@@ -165,56 +174,67 @@ questions:
     type: exact-term
     slugs: [dependabot-setup-five-repositories]
     anchors: [what-is-versioning-strategy-increase]
+    evidence: ["raises the lower bound in"]
   - id: e02
     question: What does set -o pipefail change in a bash script?
     type: exact-term
     slugs: [shell-scripting-vs-python]
     anchors: [set--e-set--u-and-set--o-pipefail-one-at-a-time]
+    evidence: ["gives a pipeline the status of its last failing command"]
   - id: e03
     question: What does the Envoy response flag UH mean?
     type: exact-term
     slugs: [istio-service-mesh-minikube-features-setup-troubleshooting, kiali-minikube-service-mesh-observability]
     anchors: [envoy-response-flags, what-to-check-in-kiali-an-operational-checklist]
+    evidence: ["No healthy upstream"]
   - id: e04
     question: Does sensitive = true keep a Terraform variable out of the state file?
     type: exact-term
     slugs: [learning-terraform-real-project-tools-repository]
     anchors: [sensitive--true-does-not-keep-a-value-out-of-state, common-beginner-mistakes]
+    evidence: ["Terraform still stores the values of sensitive variables in your state"]
   - id: e05
     question: How do I use a moved block to rename a Terraform resource?
     type: exact-term
     slugs: [learning-terraform-real-project-tools-repository]
     anchors: [refactoring-with-moved]
+    evidence: ["A rename looks like destroy-and-create unless a"]
   - id: e06
     question: What do the @dependabot recreate and @dependabot rebase comments do?
     type: exact-term
     slugs: [dependabot-setup-five-repositories]
     anchors: [what-are-the-useful-pr-comment-commands, will-grouping-hide-a-broken-update]
+    evidence: ["throws away manual edits"]
   - id: e07
     question: FATAL too many connections for role
     type: exact-term
     slugs: [cloudnativepg-postgres-cluster-minikube-terraform]
     anchors: [fatal-too-many-connections-for-role]
+    evidence: ["Each role has a connection limit (50 by default)"]
   - id: e08
     question: What does "known after apply" mean in a terraform plan?
     type: exact-term
     slugs: [learning-terraform-real-project-tools-repository]
     anchors: [known-after-apply]
+    evidence: ["the unknown spreads to everything referencing them"]
   - id: e09
     question: Which maxMemoryPolicy does the shared Valkey use?
     type: exact-term
     slugs: [valkey-redis-sentinel-minikube-terraform]
     anchors: [43-memory-durability-and-a-shared-server]
+    evidence: ["evicts only keys that carry a TTL"]
   - id: e10
     question: Why is shell=True dangerous in Python subprocess?
     type: exact-term
     slugs: [shell-scripting-vs-python]
     anchors: [why-shelltrue-and-eval-change-the-rules]
+    evidence: ["hands a string to a shell"]
   - id: e11
     question: terraform import -var-file example
     type: exact-term
     slugs: [learning-terraform-real-project-tools-repository]
     anchors: [import-adopting-something-that-already-exists]
+    evidence: ["terraform import -var-file=vars/terraform.tfvars"]
 
   # --- troubleshooting ---
   - id: t01
@@ -252,6 +272,7 @@ questions:
     type: troubleshooting
     slugs: [roboshop-ai-gateway]
     anchors: [chat-fails-with-503-feature-unavailable]
+    evidence: ["The gateway hides the reason from the customer, so read the Moks logs"]
   - id: t08
     question: A Kubernetes rollout is stuck and pods are in CrashLoopBackOff
     type: troubleshooting
@@ -440,6 +461,7 @@ questions:
     tags: [multi-hop]
     slugs: [roboshop-ai-eks-system-design, 15-essential-kubernetes-tools-devops-engineers-2026-part-2]
     anchors: [scaling-keda-for-pods-karpenter-for-nodes, keda-or-hpa, karpenter-or-cluster-autoscaler]
+    evidence: ["KEDA needs a consumer that is safe to run many times in parallel"]
   - id: x22
     question: What do the MOKS and jithendar.com observability setups have in common?
     type: concept
@@ -452,6 +474,7 @@ questions:
     tags: [multi-hop]
     slugs: [deploy-roboshop-ai-amazon-eks, istio-service-mesh-minikube-features-setup-troubleshooting]
     anchors: [step-4-put-the-nlb-in-front-of-istio, 5-on-my-cluster-the-istio-gateway-is-the-only-edge]
+    evidence: ["The gateway's Service is the only thing that defines the load balancer"]
   - id: x24
     question: Why did both the PostgreSQL and the Valkey clusters need a first install in stages?
     type: troubleshooting
@@ -476,66 +499,77 @@ questions:
     tags: [exact]
     slugs: [valkey-redis-sentinel-minikube-terraform]
     anchors: [wrongpass-invalid-username-password-pair]
+    evidence: ["the server loads new users only on restart"]
   - id: x28
     question: "OOM command not allowed when used memory > 'maxmemory'"
     type: exact-term
     tags: [exact]
     slugs: [valkey-redis-sentinel-minikube-terraform]
     anchors: [oom-command-not-allowed-when-used-memory--maxmemory]
+    evidence: ["has nothing to evict"]
   - id: x29
     question: "NOPERM user has no permissions to access database"
     type: exact-term
     tags: [exact]
     slugs: [valkey-redis-sentinel-minikube-terraform]
     anchors: [noperm--has-no-permissions-to-access-database]
+    evidence: ["The application selected a database it does not own"]
   - id: x30
     question: replica stuck at "waiting for checkpoint to complete"
     type: exact-term
     tags: [exact]
     slugs: [cloudnativepg-postgres-cluster-minikube-terraform]
     anchors: [a-replica-is-stuck-at-waiting-for-checkpoint-to-complete]
+    evidence: ["This is normal on a quiet server"]
   - id: x31
     question: "psql: invalid connection option sslnegotiation"
     type: exact-term
     tags: [exact]
     slugs: [cloudnativepg-postgres-cluster-minikube-terraform]
     anchors: [psql-says-invalid-connection-option-sslnegotiation-or-hangs-at-the-gateway]
+    evidence: ["older clients reject the option outright"]
   - id: x32
     question: 'terraform plan: no matches for kind "Cluster" in version postgresql.cnpg.io/v1'
     type: exact-term
     tags: [exact]
     slugs: [cloudnativepg-postgres-cluster-minikube-terraform]
     anchors: [plan-fails-with-no-matches-for-kind-cluster-or-database]
+    evidence: ["The operator's CRDs are not installed yet"]
   - id: x33
     question: "Provider produced inconsistent result after apply"
     type: exact-term
     tags: [exact]
     slugs: [cloudnativepg-postgres-cluster-minikube-terraform]
     anchors: [provider-produced-inconsistent-result-after-apply-on-the-operator-release]
+    evidence: ["the provider's planned manifest and the one it reads back after apply differ"]
   - id: x34
     question: while IFS= read -r line
     type: exact-term
     tags: [exact]
     slugs: [shell-scripting-vs-python]
     anchors: [reading-lines-safely-with-ifs-read--r, reading-files-line-by-line]
+    evidence: ["keeps backslashes"]
   - id: x35
     question: terraform removed block lifecycle destroy = false
     type: exact-term
     tags: [exact]
     slugs: [learning-terraform-real-project-tools-repository]
     anchors: [removing-from-terraform-without-deleting-the-removed-block]
+    evidence: ["remove the resource from state without destroying the actual resource"]
   - id: x36
     question: "Please connect an LLM to get results."
     type: exact-term
     tags: [exact]
     slugs: [roboshop-ai-gateway]
     anchors: [every-answer-says-please-connect-an-llm-to-get-results]
+    evidence: ["It is a normal state, not an error"]
   - id: x37
     question: "Error: error getting credentials when Terraform pulls the Valkey chart"
     type: exact-term
     tags: [exact]
     slugs: [valkey-redis-sentinel-minikube-terraform]
     anchors: [terraform-cannot-pull-the-chart-error-getting-credentials]
+    evidence: ["the pull fails before anything is downloaded"]
   - id: x38
     question: How do I back up Velero to Azure Blob Storage?
     type: no-answer
