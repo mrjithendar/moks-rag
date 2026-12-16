@@ -193,3 +193,19 @@ def test_compare_without_k3_reports_no_evidence_deltas() -> None:
     q = Question("a", "?", ["d"], evidence=["x"])
     base = [Outcome(q, ["d"], 0.9, chunks=[("d", "x")])]
     assert "citation_support@3" not in compare(base, base, [1], None, None)
+
+
+def test_bundled_cms_content_set_has_evidence_phrases() -> None:
+    """The bundled set the weekly job runs carries the evidence phrases copied from moks-cms, so
+    citation support is measured on a real share of the questions, not on none of them."""
+    from rag_api.eval import resolve_questions
+
+    questions, data = load_questions(resolve_questions("cms_content"), None)
+    with_evidence = [q for q in questions if q.evidence]
+    assert len(with_evidence) >= 25
+    assert data.get("collection")
+    for q in with_evidence:
+        assert q.expected, f"{q.id}: evidence on a question with no expected article"
+        for phrase in q.evidence:
+            assert 3 <= len(phrase) <= 100, f"{q.id}: {phrase!r}"
+            assert normalize(phrase) == normalize(normalize(phrase))
