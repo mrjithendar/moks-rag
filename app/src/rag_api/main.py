@@ -95,6 +95,7 @@ from rag_api.verification.contract import (
     VerifyClaimsResponse,
     summarize,
 )
+from rag_api.verification.graph import LangGraphVerifier
 from rag_api.verification.service import ClaimVerifier, VerificationContext
 
 logger = logging.getLogger("rag_api.main")
@@ -201,7 +202,7 @@ def create_app(
     github_client: httpx.Client | None = None,
     records: Any = None,
     model_registry: Any = None,
-    claim_verifier: ClaimVerifier | None = None,
+    claim_verifier: ClaimVerifier | None | Literal["default"] = "default",
 ) -> FastAPI:
     """Build and wire the FastAPI application (supports dependency injection for tests)."""
     cfg = settings or get_settings()
@@ -280,9 +281,12 @@ def create_app(
     )
     app.state.settings = cfg
     app.state.tokens = tokens
-    # The claim-verification backend (verification/service.py). None: the route answers 503 kind
-    # "disabled" even when CLAIM_VERIFICATION_ENABLED is true.
-    app.state.claim_verifier = claim_verifier
+    # The claim-verification backend (verification/service.py): the LangGraph workflow by default
+    # (verification/graph.py, KAN-237). None: the route answers 503 kind "disabled" even when
+    # CLAIM_VERIFICATION_ENABLED is true.
+    app.state.claim_verifier = (
+        LangGraphVerifier() if isinstance(claim_verifier, str) else claim_verifier
+    )
     app.add_middleware(AccessLogMiddleware)
     if cfg.playground_dir:
         playground.install(app, cfg)
