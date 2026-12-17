@@ -101,6 +101,7 @@ class Principal:
     repos: tuple[str, ...] = ()  # playground repository globs; empty = every connected repository
     evaluate: bool = False  # AccessRule.eval: per-request retrieval switches, GET /admin/reranker
     ml: bool = False  # AccessRule.ml: GET /ml/models, PUT /ml/models/{kind}
+    verify: bool = False  # AccessRule.verify: POST /internal/v1/claims/verify
 
     @property
     def can_playground(self) -> bool:
@@ -115,6 +116,16 @@ class Principal:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Service '{self.service}' may not use /ml: its access rule has no \"ml\"",
+            )
+
+    def require_verify(self) -> None:
+        if not (self.verify or self.admin):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Service '{self.service}' may not verify claims: its access rule has no "
+                    '"verify"'
+                ),
             )
 
     def require_evaluate(self, what: str) -> None:
@@ -252,6 +263,7 @@ class TokenRegistry:
             repos=tuple(rule.repos),
             evaluate=rule.eval,
             ml=rule.ml,
+            verify=rule.verify,
         )
 
 

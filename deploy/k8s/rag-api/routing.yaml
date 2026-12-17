@@ -10,6 +10,16 @@ metadata:
     app.kubernetes.io/part-of: rag
 spec:
   http:
+    # Internal routes (POST /internal/v1/claims/verify, KAN-235) are for callers inside the cluster
+    # (moks-cms in namespace jithendar calls rag-api.rag.svc.cluster.local:8000): the public edge answers 404.
+    - name: rag-api-internal-not-public
+      match:
+        - uri:
+            prefix: /rag/internal/
+        - uri:
+            exact: /rag/internal
+      directResponse:
+        status: 404
     - name: rag-api-prefix
       match:
         - uri:

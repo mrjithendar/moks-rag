@@ -683,14 +683,41 @@ Each repository logs a `repo_index_repo` line (files, indexed, unchanged, reject
 | `GET /ml/models`, `PUT /ml/models/{kind}` | `"ml"` or admin | The model registry: per kind and collection what searches use (model or rule, and why), the override and the versions; set an override `{override: auto\|rule\|model, collection: "*"\|<collection>}`, live ([ML models](docs/ML.md#models)). `GET` also lists the latest training runs (`runs`). |
 | `POST /ml/run` | `"ml"` or admin | `{kinds?: [...]}` (empty = every kind): asks for a training run now. 202 with the `rag_ml_runs` row (`status: requested`), or the request already waiting (`queued: false`); CronJob `rag-ml-requests` runs it within a minute ([Run now](docs/ML.md#run-now)). 422 for an unknown kind, 503 without a database. |
 | `GET /admin/reranker` | `"eval"` or admin | The reranker's switch, model (loaded, load error) and limits, and where rag-api runs: CPU architecture, int8 CPU features, container CPU limit, the node's CPUs ([Retrieval evaluation](#retrieval-evaluation)). |
+| `POST /internal/v1/claims/verify` | read on `collection` and `"verify"` (admin implies it); inside the cluster only | Editorial claim verification ([Claim verification](#claim-verification)): one draft revision's claims, each answered `supported`, `contradicted` or `insufficient_evidence` with its citations. 503 `kind: "disabled"` while `CLAIM_VERIFICATION_ENABLED` is off or no backend is wired. |
 
 Prompts: the system prompt is fixed per model; retrieved chunks go in the user turn inside `<documents><document doc_id=… title=… section=… url=…>` (`url` when the document's metadata has an `https://` one) and the system prompt says they are data, not instructions (retrieved text can come from third-party pages, e.g. `seo_intel`).
 
 Errors name the dependency that failed: `503` unreachable, `504` too slow, `429` rate-limited (with `Retry-After`), `502` anything else, body `{"detail", "dependency", "kind", "request_id"}`. A stream that fails after it started ends with an SSE `{"error": …}` event and `[DONE]`.
 
+## Claim verification
+
+`POST /internal/v1/claims/verify` (KAN-235) checks the factual claims of one exact draft revision against the knowledge base. It is internal: the public edge answers 404 for `/rag/internal/` (`deploy/k8s/rag-api/routing.yaml`), so callers use `http://rag-api.rag.svc.cluster.local:8000` from an admitted namespace, with a token whose rule has `"verify": true` (`moks-cms` has it) or admin. It is off until `CLAIM_VERIFICATION_ENABLED` is `"true"` and a backend is wired; until then it answers 503 with `{"dependency": "claim_verifier", "kind": "disabled"}`.
+
+Request (`app/src/rag_api/verification/contract.py`, closed: unknown fields are refused):
+
+| Field | |
+| --- | --- |
+| `draft_id`, `revision` | The draft and its exact revision (`[A-Za-z0-9._:-]{1,128}`), echoed in the answer so results bind to that revision. |
+| `collection` | Where evidence is read; default `cms_content`. |
+| `text` | The article (at most 60,000 characters): claims are extracted from it. |
+| `claims` | `[{id, text, span?: {start, end}}]`, at most 25, unique ids; spans are offsets into `text`. Send `text`, `claims` or both. |
+| `max_claims`, `deadline_seconds` | Optional: fewer claims, a shorter deadline (at most 120 s). |
+
+The deployment can lower the bounds (`CLAIM_VERIFICATION_MAX_CLAIMS`, `CLAIM_VERIFICATION_DEADLINE_SECONDS`) and picks the passages per claim (`CLAIM_VERIFICATION_TOP_K`, else `DEFAULT_TOP_K`) and the LiteLLM model (`CLAIM_VERIFICATION_MODEL`, else `DEFAULT_LLM_MODEL`).
+
+Answer: `contract_version` (`v1`), `draft_id`, `revision`, `collection`, `request_id` (the caller's `X-Request-ID`, also on the response header), `verifier`, `model`, `claims`, `summary` (claims per verdict), `partial`, `stages` (each step's name and milliseconds) and `usage` (tokens, `cost_usd` when LiteLLM reports it). Each claim: `claim_id`, `text`, `span`, `verdict`, `reason`, `rationale`, `retrieval_attempts` and `citations` (`citation_id`, `doc_id`, `chunk_id`, `collection`, `title`, `source_url`, `excerpt`, `stance`).
+
+- `supported` and `contradicted` always carry at least one citation whose `stance` matches; a backend result without one is refused (502), never passed on.
+- `insufficient_evidence` is an evidence gap (HTTP 200) and has a `reason`: `no_evidence`, `not_decided`, `invalid_citations`, `conflicting_evidence` or `time_budget`.
+- A dependency that failed is an error, not a verdict: the usual body `{"detail", "dependency", "kind", "request_id"}` with 502/503/504. The deadline passing is 504 `{"dependency": "claim_verifier", "kind": "timeout"}`.
+
+Metrics: `rag_api_claim_verifications_total{service, outcome}`, `rag_api_claim_verdicts_total{service, verdict, reason}`, and the LLM calls in `rag_api_llm_requests_total` / `rag_api_llm_tokens_total` / `rag_api_llm_cost_usd_total` (purposes `claim_extract`, `claim_assess`). Evidence searches count in `rag_api_retrievals_total{endpoint="verify"}` and are never written to the query log. Each request logs one `claim_verification` line.
+
+Rollback: set `CLAIM_VERIFICATION_ENABLED` to `"false"` (the route answers `disabled` at once after the rollout), or revert the PR; nothing is stored, so there is nothing to migrate back.
+
 ## Access: per-service tokens
 
-Every caller can get its own token, limited by the access policy in `deploy/k8s/rag-api/rag-api.yaml` (ConfigMap `rag-api-access`): `moks-cms` writes `cms_content` and has `"ml"`; `moks-seo-agent` writes `seo_intel` and reads `cms_content`; `moks-sre-agent` writes `sre_knowledge`; `repo-indexer` writes `github_repos`; `rag-playground` signs in to the Docling Playground and writes `github_repos`; `open-webui` reads everything; `rag-eval` (the evaluation job) reads everything and has `"eval"`: it may force the reranker on or off per search, read `GET /admin/reranker` and draft eval questions (`POST /eval/draft`); `rag-ml` (the training job) reads everything and has `"eval"` (it sets `fusion_weights` and an `"auto"` search's `route`, reads the fusion lists, embeds and labels queries); `rag-admin` may use `/admin/*` (admin implies `"eval"` and `"ml"`). `"ml": true` lets a service read the model registry, set overrides and ask for training runs without index admin: `moks-cms` has it for its ML card ([docs/ML.md](docs/ML.md)). With its own token, a caller's logs and metrics carry the token's service, whatever `X-Service-Name` says.
+Every caller can get its own token, limited by the access policy in `deploy/k8s/rag-api/rag-api.yaml` (ConfigMap `rag-api-access`): `moks-cms` writes `cms_content` and has `"ml"`; `moks-seo-agent` writes `seo_intel` and reads `cms_content`; `moks-sre-agent` writes `sre_knowledge`; `repo-indexer` writes `github_repos`; `rag-playground` signs in to the Docling Playground and writes `github_repos`; `open-webui` reads everything; `rag-eval` (the evaluation job) reads everything and has `"eval"`: it may force the reranker on or off per search, read `GET /admin/reranker` and draft eval questions (`POST /eval/draft`); `rag-ml` (the training job) reads everything and has `"eval"` (it sets `fusion_weights` and an `"auto"` search's `route`, reads the fusion lists, embeds and labels queries); `rag-admin` may use `/admin/*` (admin implies `"eval"` and `"ml"`). `"ml": true` lets a service read the model registry, set overrides and ask for training runs without index admin: `moks-cms` has it for its ML card ([docs/ML.md](docs/ML.md)). `"verify": true` lets it call claim verification ([Claim verification](#claim-verification)): `moks-cms` has it. With its own token, a caller's logs and metrics carry the token's service, whatever `X-Service-Name` says.
 
 The 0.1.0 shared `RAG_BEARER_TOKEN` keeps full access while `RAG_SHARED_TOKEN_ENABLED` is `"true"`, so nothing breaks during the move. To move one caller (no code change in the caller: each one already reads its token from its own Secret):
 

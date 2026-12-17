@@ -104,6 +104,9 @@ class AccessRule(BaseModel):
     # May read the model registry (GET /ml/models) and set a model's override (PUT
     # /ml/models/{kind}): moks-cms's ML card. Admin implies it; it gives no index admin endpoint.
     ml: bool = False
+    # May call POST /internal/v1/claims/verify (KAN-235): editorial claim verification, which spends
+    # LLM tokens per claim. Admin implies it. moks-cms has it for its verification step.
+    verify: bool = False
 
 
 class Settings(BaseSettings):
@@ -300,6 +303,31 @@ class Settings(BaseSettings):
             "How often rag-api checks the model registry for new versions or overrides (a cheap "
             "query; versions load only when something changed)"
         ),
+    )
+
+    # --- Claim verification (verification/, POST /internal/v1/claims/verify; KAN-235) ---
+    claim_verification_enabled: bool = Field(
+        default=False,
+        description="Serve claim verification (off: the route answers 503 kind disabled)",
+    )
+    claim_verification_deadline_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        le=120,
+        description="Longest a verification may run (empty = the contract's 120 s)",
+    )
+    claim_verification_max_claims: int | None = Field(
+        default=None,
+        ge=1,
+        le=25,
+        description="Most claims one request verifies (empty = the contract's 25)",
+    )
+    claim_verification_top_k: int | None = Field(
+        default=None, ge=1, le=20, description="Passages read per claim (empty = DEFAULT_TOP_K)"
+    )
+    claim_verification_model: str = Field(
+        default="",
+        description="LiteLLM model that extracts and assesses claims (empty = DEFAULT_LLM_MODEL)",
     )
 
     # --- Observability ---

@@ -1,0 +1,63 @@
+{
+  "request": {
+    "draft_id": "posts:istio-503",
+    "revision": "rev-7",
+    "text": "Istio answers 503 UF when the upstream connection fails. STRICT mTLS needs sidecars on both ends. Envoy was written in Go.",
+    "claims": [
+      {"id": "c1", "text": "Istio answers 503 UF when the upstream connection fails.", "span": {"start": 0, "end": 56}},
+      {"id": "c2", "text": "STRICT mTLS needs sidecars on both ends.", "span": {"start": 57, "end": 97}},
+      {"id": "c3", "text": "Envoy was written in Go.", "span": {"start": 98, "end": 122}}
+    ]
+  },
+  "claims": [
+    {
+      "claim_id": "c1",
+      "text": "Istio answers 503 UF when the upstream connection fails.",
+      "span": {"start": 0, "end": 56},
+      "verdict": "supported",
+      "rationale": "The runbook describes 503 UF as an upstream connect error.",
+      "citations": [
+        {
+          "citation_id": "c1-1",
+          "doc_id": "runbook-istio-503",
+          "chunk_id": "runbook-istio-503#0",
+          "collection": "cms_content",
+          "title": "Istio 503 Runbook",
+          "source_url": "https://jithendar.com/blog/istio-503",
+          "excerpt": "Clients see 503 UF upstream connect errors.",
+          "stance": "supports"
+        }
+      ],
+      "retrieval_attempts": 1
+    },
+    {
+      "claim_id": "c2",
+      "text": "STRICT mTLS needs sidecars on both ends.",
+      "span": {"start": 57, "end": 97},
+      "verdict": "insufficient_evidence",
+      "reason": "not_decided",
+      "citations": [],
+      "retrieval_attempts": 2
+    },
+    {
+      "claim_id": "c3",
+      "text": "Envoy was written in Go.",
+      "span": {"start": 98, "end": 122},
+      "verdict": "contradicted",
+      "rationale": "The source says Envoy is written in C++.",
+      "citations": [
+        {
+          "citation_id": "c3-1",
+          "doc_id": "envoy-intro",
+          "chunk_id": "envoy-intro#0",
+          "collection": "cms_content",
+          "title": "Envoy",
+          "source_url": null,
+          "excerpt": "Envoy is a high-performance proxy written in C++.",
+          "stance": "contradicts"
+        }
+      ],
+      "retrieval_attempts": 1
+    }
+  ]
+}
