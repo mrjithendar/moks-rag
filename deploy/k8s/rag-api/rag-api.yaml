@@ -31,7 +31,8 @@ automountServiceAccountToken: false
 #                   (Settings > AI & models > ML & retrieval).
 #   "verify": true  may call POST /internal/v1/claims/verify (editorial claim verification, KAN-235; LLM tokens per
 #                   claim); admin implies it. moks-cms has it for its verification step, which stays off until its own
-#                   admin setting is switched on.
+#                   admin setting is switched on; moks-seo-agent has it for the claim verification pilot (moks-cms
+#                   KAN-238: claim_verification_flow and the CrewAI verify step, only for drafts opted in there).
 #   rag-admin       index versions (/admin/*); issue its token only when needed
 apiVersion: v1
 kind: ConfigMap
@@ -45,7 +46,7 @@ data:
   policy.json: |
     {
       "moks-cms": {"read": ["cms_content"], "write": ["cms_content"], "ml": true, "verify": true},
-      "moks-seo-agent": {"read": ["seo_intel", "cms_content"], "write": ["seo_intel"]},
+      "moks-seo-agent": {"read": ["seo_intel", "cms_content"], "write": ["seo_intel"], "verify": true},
       "moks-sre-agent": {"read": ["sre_knowledge"], "write": ["sre_knowledge"]},
       "repo-indexer": {"read": ["github_repos"], "write": ["github_repos"]},
       "rag-playground": {"read": ["github_repos"], "write": ["github_repos"], "playground": true},
