@@ -94,6 +94,7 @@ from rag_api.verification.contract import (
     VerifyClaimsRequest,
     VerifyClaimsResponse,
     summarize,
+    text_sha256,
 )
 from rag_api.verification.graph import LangGraphVerifier
 from rag_api.verification.service import ClaimVerifier, VerificationContext
@@ -1830,10 +1831,25 @@ def create_app(
         except UpstreamError:
             metrics.CLAIM_VERIFICATIONS.labels(service=service, outcome="dependency_error").inc()
             raise
+        if payload.claims is not None:
+            # Results are matched back to the caller's claims by id: a result for a claim the
+            # caller never sent, or a full result that leaves one out, is not this request's.
+            asked = {claim.id for claim in payload.claims}
+            got = [claim.claim_id for claim in outcome.claims]
+            if (
+                len(got) != len(set(got))
+                or not set(got) <= asked
+                or (not outcome.partial and set(got) != asked)
+            ):
+                metrics.CLAIM_VERIFICATIONS.labels(service=service, outcome="invalid_result").inc()
+                raise UpstreamError(
+                    "claim_verifier", "returned results that do not match the request's claim ids"
+                )
         try:
             response = VerifyClaimsResponse(
                 draft_id=payload.draft_id,
                 revision=payload.revision,
+                text_sha256=text_sha256(payload.text) if payload.text is not None else None,
                 collection=collection,
                 request_id=principal.request_id,
                 verifier=verifier.name,

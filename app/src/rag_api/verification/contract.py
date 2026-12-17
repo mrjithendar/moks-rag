@@ -19,6 +19,8 @@ and it runs for at most MAX_DEADLINE_SECONDS (the deployment and the request may
 
 from __future__ import annotations
 
+import hashlib
+import re
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -49,8 +51,22 @@ _ID = r"^[A-Za-z0-9._:\-]{1,128}$"
 ClaimId = Annotated[str, Field(pattern=r"^[A-Za-z0-9._:\-]{1,64}$")]
 
 
+def text_sha256(text: str) -> str:
+    """The hex SHA-256 of the text's UTF-8 bytes, which ties a revision's results to its text."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+_SPACE = re.compile(r"\s+")
+
+
+def same_words(a: str, b: str) -> bool:
+    """Equal once runs of whitespace are one space and the ends are trimmed."""
+    return _SPACE.sub(" ", a).strip() == _SPACE.sub(" ", b).strip()
+
+
 class Span(BaseModel):
-    """Where a claim sits in the request's text: character offsets, end exclusive."""
+    """Where a claim sits in the request's text, end exclusive. Offsets count Unicode code points
+    (Python `str` indices), not UTF-16 units: a JavaScript caller converts."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -86,6 +102,11 @@ class VerifyClaimsRequest(BaseModel):
     )
     collection: CollectionName = Field(default="cms_content", description="Where evidence is read")
     text: str | None = Field(default=None, min_length=1, max_length=MAX_TEXT_CHARS)
+    text_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+        description="The hex SHA-256 of `text` (UTF-8) for this revision; refused when it differs",
+    )
     claims: list[ClaimInput] | None = Field(default=None, min_length=1, max_length=MAX_CLAIMS)
     max_claims: int | None = Field(
         default=None, ge=1, le=MAX_CLAIMS, description="Extract at most this many claims"
@@ -101,6 +122,11 @@ class VerifyClaimsRequest(BaseModel):
     def _consistent(self) -> VerifyClaimsRequest:
         if self.text is None and self.claims is None:
             raise ValueError("send text, claims, or both")
+        if self.text_sha256 is not None:
+            if self.text is None:
+                raise ValueError("text_sha256 needs text")
+            if text_sha256(self.text) != self.text_sha256:
+                raise ValueError("text_sha256 does not match text: revision and text differ")
         if self.claims:
             ids = [c.id for c in self.claims]
             if len(set(ids)) != len(ids):
@@ -112,6 +138,12 @@ class VerifyClaimsRequest(BaseModel):
                     raise ValueError(f"claim {claim.id}: a span needs text")
                 if claim.span.end > len(self.text):
                     raise ValueError(f"claim {claim.id}: span is outside text")
+                # The verdict binds to the claim's text, so its span must cover exactly that text.
+                if not same_words(self.text[claim.span.start : claim.span.end], claim.text):
+                    raise ValueError(
+                        f"claim {claim.id}: the span's text is not the claim's text "
+                        "(offsets are Unicode code points)"
+                    )
         return self
 
 
@@ -127,7 +159,7 @@ class Citation(BaseModel):
     excerpt: str = Field(
         min_length=1,
         max_length=MAX_EXCERPT_CHARS,
-        description="Text copied from the passage that supports or contradicts the claim",
+        description="The passage's own text that supports or contradicts the claim, as stored",
     )
     stance: Literal["supports", "contradicts"]
 
@@ -166,6 +198,9 @@ class VerifyClaimsResponse(BaseModel):
     contract_version: str = CONTRACT_VERSION
     draft_id: str
     revision: str
+    text_sha256: str | None = Field(
+        default=None, description="The hex SHA-256 of the request's text (UTF-8), when it sent one"
+    )
     collection: str
     request_id: str
     verifier: str = Field(description="The backend that decided the verdicts")

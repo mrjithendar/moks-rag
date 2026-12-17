@@ -148,7 +148,42 @@ def test_an_excerpt_matches_despite_whitespace_and_case() -> None:
             ],
         }
     )
-    assert _assess(case, FakeLLM(case["answer"])).result.verdict == "supported"
+    out = _assess(case, FakeLLM(case["answer"])).result
+    assert out.verdict == "supported"
+    # KAN-188: the citation carries the passage's own words, not the model's re-typing.
+    assert out.citations[0].excerpt == (
+        "When Envoy cannot connect to the upstream it returns HTTP 503"
+    )
+    assert out.citations[0].excerpt in CASES["supporting"]["passages"][0]["text"]
+
+
+def test_an_excerpt_whose_words_are_not_in_the_passage_is_not_a_citation() -> None:
+    case = dict(CASES["supporting"])
+    case["answer"] = json.dumps(
+        {
+            "verdict": "supported",
+            "citations": [
+                {"passage_id": "p1", "excerpt": "Envoy never returns 503", "stance": "supports"}
+            ],
+        }
+    )
+    assert _assess(case, FakeLLM(case["answer"])).result.verdict != "supported"
+
+
+def test_a_sentence_quoted_twice_maps_to_its_next_place() -> None:
+    text = "Pods restart. Istio returns 503. Pods restart."
+    answer = json.dumps(
+        {
+            "claims": [
+                {"text": "Pods restart.", "quote": "Pods restart."},
+                {"text": "Istio returns 503.", "quote": "Istio returns 503."},
+                {"text": "Pods restart again.", "quote": "Pods restart."},
+            ]
+        }
+    )
+    out = asyncio.run(extract_claims(_request(text=text), _context(FakeLLM(answer)), limit=25))
+    spans = [(c.span.start, c.span.end) for c in out.claims if c.span]
+    assert spans == [(0, 13), (14, 32), (33, 46)]
 
 
 def test_a_verdict_without_its_own_stance_is_not_justified() -> None:
