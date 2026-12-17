@@ -7,9 +7,9 @@ kind: Component
 images:
   - name: ghcr.io/mrjithendar/moks-rag-api
     newName: ghcr.io/mrjithendar/moks-rag-api
-    newTag: c424951144ab16727857a6783c52cba7544305c9
+    newTag: e1bcade11411fd3b54f7c8c21751ffd37c8cf0c5
   # The rag-ml image is the same package with the tag <sha>-ml (a new package would start private, and the cluster pulls
   # without credentials). Its CronJob names the placeholder moks-rag-ml so that it gets this tag, not rag-api's.
   - name: moks-rag-ml
     newName: ghcr.io/mrjithendar/moks-rag-api
-    newTag: c424951144ab16727857a6783c52cba7544305c9-ml
+    newTag: e1bcade11411fd3b54f7c8c21751ffd37c8cf0c5-ml
