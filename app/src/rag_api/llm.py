@@ -7,6 +7,7 @@ for usage (stream_options.include_usage) so token counts are known for streamed 
 
 from __future__ import annotations
 
+import contextlib
 import json
 from collections.abc import AsyncIterator
 from typing import Any
@@ -18,6 +19,10 @@ from rag_api.errors import from_response, upstream
 
 DEPENDENCY = "litellm"
 DONE = "[DONE]"
+# LiteLLM's proxy reports each answer's cost in this header; chat_completions copies it into the
+# answer under COST_KEY (absent when LiteLLM knows no price for the model).
+COST_HEADER = "x-litellm-response-cost"
+COST_KEY = "_litellm_cost_usd"
 
 
 class LLMStream:
@@ -107,7 +112,12 @@ class LiteLLMClient:
                 json=self._payload(model, messages, temperature, max_tokens, stream=False),
             )
             resp.raise_for_status()
-        return resp.json()
+        answer = resp.json()
+        raw_cost = resp.headers.get(COST_HEADER)
+        if raw_cost and isinstance(answer, dict):
+            with contextlib.suppress(ValueError):
+                answer[COST_KEY] = float(raw_cost)
+        return answer
 
     async def open_stream(
         self,

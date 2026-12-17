@@ -29,6 +29,9 @@ automountServiceAccountToken: false
 #   "ml": true      reads the model registry, sets overrides and asks for training runs (GET /ml/models, PUT
 #                   /ml/models/{kind}, POST /ml/run; docs/ML.md); admin implies it. moks-cms has it for its ML card
 #                   (Settings > AI & models > ML & retrieval).
+#   "verify": true  may call POST /internal/v1/claims/verify (editorial claim verification, KAN-235; LLM tokens per
+#                   claim); admin implies it. moks-cms has it for its verification step, which stays off until its own
+#                   admin setting is switched on.
 #   rag-admin       index versions (/admin/*); issue its token only when needed
 apiVersion: v1
 kind: ConfigMap
@@ -41,7 +44,7 @@ metadata:
 data:
   policy.json: |
     {
-      "moks-cms": {"read": ["cms_content"], "write": ["cms_content"], "ml": true},
+      "moks-cms": {"read": ["cms_content"], "write": ["cms_content"], "ml": true, "verify": true},
       "moks-seo-agent": {"read": ["seo_intel", "cms_content"], "write": ["seo_intel"]},
       "moks-sre-agent": {"read": ["sre_knowledge"], "write": ["sre_knowledge"]},
       "repo-indexer": {"read": ["github_repos"], "write": ["github_repos"]},
@@ -182,6 +185,19 @@ spec:
             # Recall@3 alert floor per collection, JSON {"cms_content": <floor>}: RagEvalRecallBelowFloor fires under it
             # (k8s-deployments alerts.yml). Empty = no floor, no alert. The owner sets the numbers.
             - name: EVAL_RECALL_FLOORS
+              value: ""
+            # --- Claim verification (POST /internal/v1/claims/verify, README "Claim verification"; KAN-235) ---
+            # "false": the route answers 503 kind "disabled". It also stays unavailable until a backend is wired.
+            - name: CLAIM_VERIFICATION_ENABLED
+              value: "false"
+            # Empty = the contract's own bounds (25 claims, 120 s); DEFAULT_TOP_K passages per claim; DEFAULT_LLM_MODEL.
+            - name: CLAIM_VERIFICATION_MAX_CLAIMS
+              value: ""
+            - name: CLAIM_VERIFICATION_DEADLINE_SECONDS
+              value: ""
+            - name: CLAIM_VERIFICATION_TOP_K
+              value: ""
+            - name: CLAIM_VERIFICATION_MODEL
               value: ""
             # --- Docling Playground (README "Docling Playground") ---
             # Where conversion results are kept; empty turns the playground off.

@@ -104,6 +104,22 @@ ML_FALLBACKS = Counter(
     "Searches where the model's (or the request's) value failed and the rule was used instead",
     ["kind", "collection"],
 )
+CLAIM_VERIFICATIONS = Counter(
+    "rag_api_claim_verifications_total",
+    "Claim-verification requests, by outcome (ok, partial, disabled, timeout, dependency_error, "
+    "invalid_result)",
+    ["service", "outcome"],
+)
+CLAIM_VERDICTS = Counter(
+    "rag_api_claim_verdicts_total",
+    "Claims verified, by verdict and reason (reason empty for supported and contradicted)",
+    ["service", "verdict", "reason"],
+)
+LLM_COST = Counter(
+    "rag_api_llm_cost_usd_total",
+    "Cost LiteLLM reported for its answers (x-litellm-response-cost), in USD",
+    ["service", "model", "purpose"],
+)
 COLLECTION_INFO = Gauge(
     "rag_api_collection_info",
     "1 for the physical collection each logical collection is served from",
@@ -129,6 +145,12 @@ def record_usage(service: str, model: str, purpose: str, usage: dict[str, Any] |
         value = usage.get(key)
         if isinstance(value, int | float) and value > 0:
             LLM_TOKENS.labels(service=service, model=model, purpose=purpose, kind=kind).inc(value)
+
+
+def record_cost(service: str, model: str, purpose: str, cost: Any) -> None:
+    """Count the cost LiteLLM reported for one answer (absent when LiteLLM knows no price)."""
+    if isinstance(cost, int | float) and cost > 0:
+        LLM_COST.labels(service=service, model=model, purpose=purpose).inc(cost)
 
 
 _server: Any = None

@@ -41,7 +41,7 @@ from rag_api.errors import (
     from_httpx,
 )
 from rag_api.indexer import Indexer, IngestDoc, NoIndexableText, record_ingest
-from rag_api.llm import DONE, LiteLLMClient, LLMStream
+from rag_api.llm import COST_KEY, DONE, LiteLLMClient, LLMStream
 from rag_api.ml import models as _model_kinds  # noqa: F401 - registers the model kinds
 from rag_api.ml import runs as ml_runs
 from rag_api.ml.kinds import GLOBAL, KINDS
@@ -88,6 +88,14 @@ from rag_api.prompts import (
 )
 from rag_api.rerank import Reranked, RerankGate, host_info
 from rag_api.store import HIDDEN_KEYS, Hybrid, QdrantStore
+from rag_api.verification.contract import (
+    MAX_CLAIMS,
+    MAX_DEADLINE_SECONDS,
+    VerifyClaimsRequest,
+    VerifyClaimsResponse,
+    summarize,
+)
+from rag_api.verification.service import ClaimVerifier, VerificationContext
 
 logger = logging.getLogger("rag_api.main")
 
@@ -193,6 +201,7 @@ def create_app(
     github_client: httpx.Client | None = None,
     records: Any = None,
     model_registry: Any = None,
+    claim_verifier: ClaimVerifier | None = None,
 ) -> FastAPI:
     """Build and wire the FastAPI application (supports dependency injection for tests)."""
     cfg = settings or get_settings()
@@ -271,6 +280,9 @@ def create_app(
     )
     app.state.settings = cfg
     app.state.tokens = tokens
+    # The claim-verification backend (verification/service.py). None: the route answers 503 kind
+    # "disabled" even when CLAIM_VERIFICATION_ENABLED is true.
+    app.state.claim_verifier = claim_verifier
     app.add_middleware(AccessLogMiddleware)
     if cfg.playground_dir:
         playground.install(app, cfg)
@@ -693,6 +705,7 @@ def create_app(
             raise
         metrics.LLM_REQUESTS.labels(**labels, outcome="ok").inc()
         metrics.record_usage(principal.metrics_service, model, purpose, resp.get("usage"))
+        metrics.record_cost(principal.metrics_service, model, purpose, resp.get(COST_KEY))
         return resp
 
     def stream_response(
@@ -1692,6 +1705,169 @@ def create_app(
                 "litellm", f"returned no usable labels: {exc}", kind="rejected"
             ) from exc
         return RouteLabelsResponse(model=model, labels=labels)
+
+    # --- Claim verification (verification/, KAN-235): internal, never routed by the public edge ---
+
+    def verification_refused(
+        principal: Principal, outcome: str, http_status: int, kind: str, detail: str
+    ) -> JSONResponse:
+        metrics.CLAIM_VERIFICATIONS.labels(service=principal.metrics_service, outcome=outcome).inc()
+        return JSONResponse(
+            status_code=http_status,
+            content={
+                "detail": detail,
+                "dependency": "claim_verifier",
+                "kind": kind,
+                "request_id": principal.request_id,
+            },
+        )
+
+    @app.post(
+        "/internal/v1/claims/verify",
+        response_model=VerifyClaimsResponse,
+        tags=["internal"],
+        responses={
+            503: {
+                "description": "Verification is disabled (kind disabled) or a dependency is down"
+            },
+            502: {"description": "A dependency failed or the verifier returned an invalid result"},
+            504: {"description": "The deadline passed (dependency claim_verifier, kind timeout)"},
+        },
+    )
+    async def verify_claims(
+        payload: VerifyClaimsRequest, request: Request, principal: Principal = AuthDep
+    ) -> Any:
+        """Verdicts for one draft revision's claims, each with the evidence it rests on.
+        insufficient_evidence (HTTP 200) is an evidence gap; a dependency that failed is an error
+        (502/503/504 with `dependency` and `kind`), never a verdict."""
+        principal.require_read(payload.collection)
+        principal.require_verify()
+        verifier: ClaimVerifier | None = request.app.state.claim_verifier
+        if not cfg.claim_verification_enabled or verifier is None:
+            reason = (
+                "claim verification is disabled (CLAIM_VERIFICATION_ENABLED)"
+                if not cfg.claim_verification_enabled
+                else "no claim verification backend is wired"
+            )
+            log_event(
+                "claim_verification_unavailable",
+                request_id=principal.request_id,
+                service=principal.service_name,
+                draft_id=payload.draft_id,
+                revision=payload.revision,
+                reason=reason,
+            )
+            return verification_refused(principal, "disabled", 503, "disabled", reason)
+        max_claims = min(
+            payload.max_claims or MAX_CLAIMS, cfg.claim_verification_max_claims or MAX_CLAIMS
+        )
+        if payload.claims and len(payload.claims) > max_claims:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"at most {max_claims} claims per request",
+            )
+        budget = min(
+            payload.deadline_seconds or MAX_DEADLINE_SECONDS,
+            cfg.claim_verification_deadline_seconds or MAX_DEADLINE_SECONDS,
+        )
+        started = time.monotonic()
+        model = cfg.claim_verification_model or cfg.default_llm_model
+        top_k = cfg.claim_verification_top_k or cfg.default_top_k
+        collection = payload.collection
+
+        async def retrieve_evidence(query: str, k: int) -> list[RetrievedChunk]:
+            # The existing hybrid search with the caller's access rules. Never written to the query
+            # log: claim texts are not searches people made, so they must not become training data.
+            floor, _ = ml_choice(request, "min_dense_score", collection, None, rule=None)
+            found = await retrieve(
+                request,
+                principal,
+                collection=collection,
+                query=query,
+                top_k=k,
+                filters=None,
+                min_dense_score=floor,
+                endpoint="verify",
+            )
+            return found.chunks
+
+        async def complete_for(
+            purpose: str, messages: list[dict[str, Any]], max_tokens: int
+        ) -> dict[str, Any]:
+            return await complete(
+                request,
+                principal,
+                model=model,
+                purpose=purpose,
+                messages=messages,
+                temperature=0.0,
+                max_tokens=max_tokens,
+            )
+
+        context = VerificationContext(
+            request_id=principal.request_id,
+            service=principal.metrics_service,
+            collection=collection,
+            deadline=started + budget,
+            retrieve=retrieve_evidence,
+            complete=complete_for,
+            model=model,
+            top_k=top_k,
+            max_claims=max_claims,
+        )
+        service = principal.metrics_service
+        try:
+            outcome = await asyncio.wait_for(verifier.verify(payload, context), timeout=budget)
+        except TimeoutError as exc:
+            metrics.CLAIM_VERIFICATIONS.labels(service=service, outcome="timeout").inc()
+            raise UpstreamError(
+                "claim_verifier", f"did not finish within {budget:g} s", kind="timeout"
+            ) from exc
+        except UpstreamError:
+            metrics.CLAIM_VERIFICATIONS.labels(service=service, outcome="dependency_error").inc()
+            raise
+        try:
+            response = VerifyClaimsResponse(
+                draft_id=payload.draft_id,
+                revision=payload.revision,
+                collection=collection,
+                request_id=principal.request_id,
+                verifier=verifier.name,
+                model=outcome.model,
+                claims=outcome.claims,
+                summary=summarize(outcome.claims),
+                partial=outcome.partial,
+                stages=outcome.stages,
+                usage=outcome.usage,
+            )
+        except ValidationError as exc:
+            metrics.CLAIM_VERIFICATIONS.labels(service=service, outcome="invalid_result").inc()
+            raise UpstreamError(
+                "claim_verifier", f"returned an invalid result: {exc.errors()[0]['msg']}"
+            ) from exc
+        metrics.CLAIM_VERIFICATIONS.labels(
+            service=service, outcome="partial" if response.partial else "ok"
+        ).inc()
+        for claim in response.claims:
+            metrics.CLAIM_VERDICTS.labels(
+                service=service, verdict=claim.verdict, reason=claim.reason or ""
+            ).inc()
+        log_event(
+            "claim_verification",
+            request_id=principal.request_id,
+            service=principal.service_name,
+            draft_id=payload.draft_id,
+            revision=payload.revision,
+            collection=collection,
+            verifier=verifier.name,
+            model=response.model,
+            claims=len(response.claims),
+            summary=response.summary,
+            partial=response.partial,
+            stages=[{"name": st.name, "ms": st.ms} for st in response.stages],
+            duration_ms=round((time.monotonic() - started) * 1000, 2),
+        )
+        return response
 
     # --- Admin: the reranker (rerank.py, README "Retrieval evaluation") ---
 
