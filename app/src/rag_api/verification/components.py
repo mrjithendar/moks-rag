@@ -420,10 +420,13 @@ def no_evidence(claim: ClaimInput, attempts: int) -> ClaimResult:
 
 
 async def retrieve_evidence(
-    claim: ClaimInput, context: VerificationContext, query: str | None = None
+    claim: ClaimInput,
+    context: VerificationContext,
+    top_k: int | None = None,
+    query: str | None = None,
 ) -> list[RetrievedChunk]:
     """The passages the existing hybrid search returns for the claim, with the caller's access."""
-    return await context.retrieve(query or claim.text, context.top_k)
+    return await context.retrieve(query or claim.text, top_k or context.top_k)
 
 
 async def assess_claim(
