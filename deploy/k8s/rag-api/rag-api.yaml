@@ -189,8 +189,10 @@ spec:
               value: ""
             # --- Claim verification (POST /internal/v1/claims/verify, README "Claim verification"; KAN-235) ---
             # "false": the route answers 503 kind "disabled". It also stays unavailable until a backend is wired.
+            # KAN-238: turned on by the owner on 2026-12-18 for the claim verification pilot. Only principals with
+            # "verify" in rag-api-access (moks-cms, moks-seo-agent) can call it. Rollback: set back to "false".
             - name: CLAIM_VERIFICATION_ENABLED
-              value: "false"
+              value: "true"
             # Empty = the contract's own bounds (25 claims, 120 s); DEFAULT_TOP_K passages per claim; DEFAULT_LLM_MODEL.
             - name: CLAIM_VERIFICATION_MAX_CLAIMS
               value: ""
