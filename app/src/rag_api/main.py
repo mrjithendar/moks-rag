@@ -1857,6 +1857,7 @@ def create_app(
                 claims=outcome.claims,
                 summary=summarize(outcome.claims),
                 partial=outcome.partial,
+                coverage=outcome.coverage,
                 stages=outcome.stages,
                 usage=outcome.usage,
             )
@@ -1884,6 +1885,7 @@ def create_app(
             claims=len(response.claims),
             summary=response.summary,
             partial=response.partial,
+            coverage=response.coverage.model_dump() if response.coverage else None,
             stages=[{"name": st.name, "ms": st.ms} for st in response.stages],
             duration_ms=round((time.monotonic() - started) * 1000, 2),
         )

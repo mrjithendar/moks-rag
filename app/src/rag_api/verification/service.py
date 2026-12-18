@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from rag_api.models import RetrievedChunk
-from rag_api.verification.contract import ClaimResult, Stage, VerifyClaimsRequest
+from rag_api.verification.contract import ClaimResult, Coverage, Stage, VerifyClaimsRequest
 
 # (query, top_k) -> the passages the caller may read, from the existing hybrid search.
 Retriever = Callable[[str, int], Awaitable[list[RetrievedChunk]]]
@@ -45,6 +45,7 @@ class VerificationOutcome:
     stages: list[Stage] = field(default_factory=list)
     model: str | None = None
     usage: dict[str, float] = field(default_factory=dict)
+    coverage: Coverage | None = None
 
 
 class ClaimVerifier(Protocol):

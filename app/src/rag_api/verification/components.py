@@ -254,7 +254,21 @@ class Extraction:
     usage: Usage = field(default_factory=Usage)
     ms: float = 0.0
     source: Literal["request", "model"] = "request"
-    dropped: int = 0
+    dropped: int = 0  # duplicates + over_cap
+    limit: int = 0  # the most claims this extraction could keep
+    offered: int = (
+        0  # claims the caller sent or the model returned, before deduplication and the cap
+    )
+    duplicates: int = 0
+    over_cap: int = 0  # claims left out because `limit` was reached
+
+    @property
+    def cap_reached(self) -> bool:
+        """Extraction stopped at its limit, so the text may hold more claims than were selected.
+
+        The prompt asks the model for at most `limit` claims, so a model that obeys gives exactly
+        `limit`: that counts as reaching it."""
+        return self.over_cap > 0 or (self.source == "model" and len(self.claims) >= self.limit)
 
 
 def _span_of(text: str, quote: str | None, after: int = 0) -> Span | None:
@@ -277,7 +291,16 @@ async def extract_claims(
     """The claims to verify: the caller's own, or the article split into atomic claims."""
     started = time.monotonic()
     if request.claims:
-        return Extraction(claims=list(request.claims)[:limit], ms=0.0, source="request")
+        sent = list(request.claims)
+        return Extraction(
+            claims=sent[:limit],
+            ms=0.0,
+            source="request",
+            dropped=max(len(sent) - limit, 0),
+            limit=limit,
+            offered=len(sent),
+            over_cap=max(len(sent) - limit, 0),
+        )
     assert request.text is not None  # the contract needs text or claims
     usage = Usage()
     parsed: ExtractionOutput = await _ask(
@@ -291,16 +314,17 @@ async def extract_claims(
     )
     claims: list[ClaimInput] = []
     seen: set[str] = set()
-    dropped = 0
+    duplicates = 0
+    over_cap = 0
     after = 0
     for item in parsed.claims:
         text = item.text.strip()
         key = _normalize(text)
         if not text or key in seen:
-            dropped += 1
+            duplicates += 1
             continue
         if len(claims) >= limit:
-            dropped += 1
+            over_cap += 1
             continue
         seen.add(key)
         span = _span_of(request.text, item.quote, after)
@@ -312,7 +336,11 @@ async def extract_claims(
         usage=usage,
         ms=(time.monotonic() - started) * 1000,
         source="model",
-        dropped=dropped,
+        dropped=duplicates + over_cap,
+        limit=limit,
+        offered=len(parsed.claims),
+        duplicates=duplicates,
+        over_cap=over_cap,
     )
 
 
