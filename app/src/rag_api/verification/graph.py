@@ -39,7 +39,13 @@ from rag_api.verification.components import (
     extract_claims,
     retrieve_evidence,
 )
-from rag_api.verification.contract import ClaimInput, ClaimResult, Stage, VerifyClaimsRequest
+from rag_api.verification.contract import (
+    ClaimInput,
+    ClaimResult,
+    Coverage,
+    Stage,
+    VerifyClaimsRequest,
+)
 from rag_api.verification.service import VerificationContext, VerificationOutcome
 
 NAME = "langgraph-v1"
@@ -92,6 +98,9 @@ class VerifyState(TypedDict, total=False):
     retried: bool
     exhausted: bool
     usage: Usage
+    extraction: dict[
+        str, Any
+    ]  # coverage facts from extract: source, limit, cap_reached, over_cap, duplicates
     stages: Annotated[list[Stage], operator.add]
 
 
@@ -144,6 +153,13 @@ async def extract_node(state: VerifyState, runtime: Runtime[GraphContext]) -> di
         "retried": False,
         "exhausted": False,
         "usage": usage,
+        "extraction": {
+            "source": extraction.source,
+            "limit": extraction.limit or ctx.verification.max_claims,
+            "cap_reached": extraction.cap_reached,
+            "over_cap": extraction.over_cap,
+            "duplicates": extraction.duplicates,
+        },
         "stages": [
             _stage(
                 "extract",
@@ -151,6 +167,11 @@ async def extract_node(state: VerifyState, runtime: Runtime[GraphContext]) -> di
                 source=extraction.source,
                 claims=len(ids),
                 dropped=extraction.dropped,
+                offered=extraction.offered,
+                duplicates=extraction.duplicates,
+                over_cap=extraction.over_cap,
+                limit=extraction.limit,
+                cap_reached=extraction.cap_reached,
             )
         ],
     }
@@ -298,6 +319,21 @@ async def assemble_node(state: VerifyState, runtime: Runtime[GraphContext]) -> d
     }
 
 
+def coverage_of(claims: list[ClaimResult], extraction: dict[str, Any]) -> Coverage:
+    """KAN-251: how many selected claims were checked, and whether extraction hit its limit."""
+    unchecked = sum(1 for c in claims if c.reason == "time_budget")
+    return Coverage(
+        source=extraction["source"],
+        selected=len(claims),
+        checked=len(claims) - unchecked,
+        unchecked=unchecked,
+        limit=max(extraction["limit"], len(claims), 1),
+        cap_reached=bool(extraction["cap_reached"]),
+        over_cap=int(extraction["over_cap"]),
+        duplicates=int(extraction["duplicates"]),
+    )
+
+
 def build_graph() -> Any:
     graph = StateGraph(VerifyState, context_schema=GraphContext)
     graph.add_node("extract", extract_node)
@@ -342,6 +378,7 @@ class LangGraphVerifier:
         return VerificationOutcome(
             claims=claims,
             partial=any(c.reason == "time_budget" for c in claims),
+            coverage=coverage_of(claims, state["extraction"]),
             stages=state["stages"],
             model=context.model if state["usage"].calls else None,
             usage=state["usage"].as_dict(),

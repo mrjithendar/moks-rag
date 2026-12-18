@@ -194,6 +194,42 @@ class Stage(BaseModel):
     detail: dict[str, int | float | str | bool | None] = Field(default_factory=dict)
 
 
+class Coverage(BaseModel):
+    """Which of the revision's claims were checked (KAN-251).
+
+    Coverage is about the claims the verifier selected, never every claim in the article:
+    extraction keeps at most `limit` claims. Added to contract v1 as an optional field: a backend or
+    an older answer without it stays valid, and a caller that sees none knows only the claims
+    listed."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: Literal["request", "model"] = Field(
+        description="request: the caller's own claims; model: extracted from the text"
+    )
+    selected: int = Field(ge=0, description="Claims selected for checking (the answer lists each)")
+    checked: int = Field(ge=0, description="Selected claims assessed before the deadline")
+    unchecked: int = Field(ge=0, description="Selected claims the time budget did not reach")
+    limit: int = Field(ge=1, le=MAX_CLAIMS, description="The most claims this request could select")
+    cap_reached: bool = Field(
+        description="Extraction stopped at `limit`: the text may hold claims that were not selected"
+    )
+    over_cap: int = Field(
+        default=0, ge=0, description="Claims the extractor offered beyond `limit`, left unselected"
+    )
+    duplicates: int = Field(default=0, ge=0, description="Repeated claims the extractor dropped")
+
+    @model_validator(mode="after")
+    def _counts(self) -> Coverage:
+        if self.checked + self.unchecked != self.selected:
+            raise ValueError("coverage: checked + unchecked must equal selected")
+        if self.selected > self.limit:
+            raise ValueError("coverage: more claims selected than the limit")
+        if self.over_cap and not self.cap_reached:
+            raise ValueError("coverage: claims beyond the limit mean the cap was reached")
+        return self
+
+
 class VerifyClaimsResponse(BaseModel):
     contract_version: str = CONTRACT_VERSION
     draft_id: str
@@ -210,6 +246,9 @@ class VerifyClaimsResponse(BaseModel):
     partial: bool = Field(
         default=False, description="True when the deadline ended the work before every claim"
     )
+    coverage: Coverage | None = Field(
+        default=None, description="How many selected claims were checked (KAN-251; optional in v1)"
+    )
     stages: list[Stage] = Field(default_factory=list)
     usage: dict[str, float] = Field(
         default_factory=dict, description="LLM tokens (prompt, completion) and cost_usd when known"
@@ -223,6 +262,12 @@ class VerifyClaimsResponse(BaseModel):
         claim_ids = [c.claim_id for c in self.claims]
         if len(set(claim_ids)) != len(claim_ids):
             raise ValueError("claim ids must be unique")
+        if self.coverage is not None:
+            unchecked = sum(1 for c in self.claims if c.reason == "time_budget")
+            if self.coverage.selected != len(self.claims) or self.coverage.unchecked != unchecked:
+                raise ValueError("coverage does not match the claims answered")
+            if self.coverage.unchecked and not self.partial:
+                raise ValueError("coverage: unchecked claims make the answer partial")
         return self
 
 
