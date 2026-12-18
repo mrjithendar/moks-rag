@@ -257,13 +257,18 @@ class Extraction:
     dropped: int = 0
 
 
-def _span_of(text: str, quote: str | None) -> Span | None:
+def _span_of(text: str, quote: str | None, after: int = 0) -> Span | None:
+    """Where the quote is in the article: its first place at or after `after` (claims come in the
+    article's order, so a sentence quoted twice maps to its next place, not always the first)."""
+    quote = (quote or "").strip()
     if not quote:
         return None
-    start = text.find(quote.strip())
+    start = text.find(quote, after)
+    if start < 0:
+        start = text.find(quote)
     if start < 0:
         return None
-    return Span(start=start, end=start + len(quote.strip()))
+    return Span(start=start, end=start + len(quote))
 
 
 async def extract_claims(
@@ -287,6 +292,7 @@ async def extract_claims(
     claims: list[ClaimInput] = []
     seen: set[str] = set()
     dropped = 0
+    after = 0
     for item in parsed.claims:
         text = item.text.strip()
         key = _normalize(text)
@@ -297,9 +303,10 @@ async def extract_claims(
             dropped += 1
             continue
         seen.add(key)
-        claims.append(
-            ClaimInput(id=f"c{len(claims) + 1}", text=text, span=_span_of(request.text, item.quote))
-        )
+        span = _span_of(request.text, item.quote, after)
+        if span is not None:
+            after = span.end
+        claims.append(ClaimInput(id=f"c{len(claims) + 1}", text=text, span=span))
     return Extraction(
         claims=claims,
         usage=usage,
@@ -348,6 +355,15 @@ def _citation(
     )
 
 
+def verbatim(excerpt: str, passage: str) -> str | None:
+    """The passage's own text that the excerpt quotes (whitespace and case aside), or None."""
+    words = excerpt.split()
+    if not words:
+        return None
+    found = re.search(r"\s+".join(re.escape(w) for w in words), passage, re.IGNORECASE)
+    return found.group(0) if found else None
+
+
 def validate_citations(
     claim_id: str, cited: list[CitedPassage], chunks: list[RetrievedChunk], collection: str
 ) -> tuple[list[Citation], int]:
@@ -358,8 +374,8 @@ def validate_citations(
     invalid = 0
     for item in cited:
         chunk = by_id.get(item.passage_id.strip().upper())
-        excerpt = item.excerpt.strip()
-        if chunk is None or not excerpt or _normalize(excerpt) not in _normalize(chunk.text):
+        excerpt = verbatim(item.excerpt, chunk.text) if chunk is not None else None
+        if chunk is None or not excerpt:
             invalid += 1
             continue
         key = (chunk.id, item.stance)

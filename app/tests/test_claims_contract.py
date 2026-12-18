@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from rag_api.errors import UpstreamError
-from rag_api.verification.contract import ClaimResult, VerifyClaimsRequest
+from rag_api.verification.contract import ClaimResult, VerifyClaimsRequest, text_sha256
 from rag_api.verification.service import VerificationContext, VerificationOutcome
 from tests.conftest import POLICY, auth, build_client, ingest, make_settings, svc
 
@@ -131,6 +131,8 @@ def test_valid_request_answers_validated_verdicts(fakes: dict[str, Any]) -> None
         {"claims": [{"id": "c1", "text": "a"}, {"id": "c1", "text": "b"}]},  # duplicate ids
         {"claims": [{"id": "c1", "text": "a", "span": {"start": 5, "end": 500}}]},  # outside text
         {"claims": [{"id": "c1", "text": "a", "span": {"start": 5, "end": 5}}]},  # empty span
+        {"claims": [{"id": "c1", "text": "a", "span": {"start": 0, "end": 5}}]},  # not its text
+        {"text_sha256": "0" * 64},  # a hash of another revision's text
         {"claims": [{"id": f"c{i}", "text": "a"} for i in range(26)]},  # over the contract's cap
         {"text": "x" * 60_001},  # over the text cap
         {"deadline_seconds": 121},
@@ -209,6 +211,40 @@ def test_unattributed_verdict_from_a_backend_is_refused(fakes: dict[str, Any]) -
     with verify_client(fakes, FixtureVerifier(claims, raw=True)) as c:
         resp = c.post(ROUTE, headers=svc("moks-cms"), json=FIXTURE["request"])
     assert resp.status_code == 502
+    assert resp.json()["dependency"] == "claim_verifier"
+
+
+def test_the_text_hash_is_checked_and_echoed(fakes: dict[str, Any]) -> None:
+    digest = text_sha256(FIXTURE["request"]["text"])
+    with verify_client(fakes, FixtureVerifier()) as c:
+        resp = c.post(
+            ROUTE, headers=svc("moks-cms"), json={**FIXTURE["request"], "text_sha256": digest}
+        )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["text_sha256"] == digest
+
+
+def test_spans_count_code_points_not_utf16_units() -> None:
+    text = "🚀 Istio answers 503. Envoy logs UF."
+    claim = {"id": "c1", "text": "Istio answers 503.", "span": {"start": 2, "end": 20}}
+    VerifyClaimsRequest(draft_id="posts:x", revision="r1", text=text, claims=[claim])
+    utf16 = {**claim, "span": {"start": 3, "end": 21}}  # what a JavaScript string index gives
+    with pytest.raises(ValueError, match="not the claim's text"):
+        VerifyClaimsRequest(draft_id="posts:x", revision="r1", text=text, claims=[utf16])
+
+
+@pytest.mark.parametrize(
+    "claims",
+    [
+        lambda fx: [*fx, {**fx[0], "claim_id": "c99"}],  # a claim nobody asked about
+        lambda fx: fx[:2],  # a full result that leaves one out
+        lambda fx: [fx[0], *fx[:2]],  # one claim answered twice
+    ],
+)
+def test_results_must_answer_the_requests_claim_ids(fakes: dict[str, Any], claims: Any) -> None:
+    with verify_client(fakes, FixtureVerifier(claims(FIXTURE["claims"]))) as c:
+        resp = c.post(ROUTE, headers=svc("moks-cms"), json=FIXTURE["request"])
+    assert resp.status_code == 502, resp.text
     assert resp.json()["dependency"] == "claim_verifier"
 
 

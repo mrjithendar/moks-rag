@@ -193,7 +193,11 @@ def require_ml(module: str) -> Any:
     except (ImportError, OSError) as exc:
         if os.environ.get("RAG_TEST_ML_REQUIRED"):
             raise
-        pytest.skip(f"{module} unavailable here ({type(exc).__name__}): pip install -e '.[ml]'")
+        # Test files call this at import time, so the skip must be allowed at module level.
+        pytest.skip(
+            f"{module} unavailable here ({type(exc).__name__}): pip install -e '.[ml]'",
+            allow_module_level=True,
+        )
 
 
 def make_settings(**overrides: Any) -> Settings:
